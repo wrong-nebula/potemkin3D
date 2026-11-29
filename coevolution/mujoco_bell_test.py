@@ -30,6 +30,33 @@ import mujoco_audit as ma
 BELL_RE = re.compile(r"(bell|clapper|knocker|ring|pendulum|chime|wheel|sheave|handwheel|sail|rotor|vane)", re.I)
 
 
+def _coacd_worker(verts, tris, q):
+    import coacd
+
+    coacd.set_log_level("error")
+    q.put(coacd.run_coacd(coacd.Mesh(verts, tris), threshold=0.015, max_convex_hull=18, seed=42))
+
+
+def coacd_with_timeout(verts, tris, timeout_s: float):
+    """CoACD in a child process, killed after `timeout_s` (its runtime on one mid-sized concave part can
+    exceed 10 minutes; the C++ call cannot be interrupted from Python). None on timeout or error."""
+    import multiprocessing as mp
+
+    ctx = mp.get_context("spawn")
+    q = ctx.Queue()
+    proc = ctx.Process(target=_coacd_worker, args=(np.asarray(verts), np.asarray(tris), q), daemon=True)
+    proc.start()
+    try:
+        res = q.get(timeout=timeout_s)
+    except Exception:
+        res = None
+    proc.join(timeout=1)
+    if proc.is_alive():
+        proc.kill()
+        proc.join(timeout=2)
+    return res
+
+
 def run_bell_swing_test(doc_path: Path) -> dict | None:
     with tempfile.TemporaryDirectory() as td:
         tdir = Path(td)
@@ -101,11 +128,11 @@ def run_bell_swing_test(doc_path: Path) -> dict | None:
             for pt in concave_rotor + concave_static:
                 # CoACD time grows steeply with mesh size: a large boolean-cut "arch" wall near the bell took
                 # 45+ min (2026-11-29). Big or late parts keep their default convex hull instead.
-                if len(pt["tris"]) > 6000 or _time.time() - _t0 > 120:
+                left = 120 - (_time.time() - _t0)
+                if len(pt["tris"]) > 6000 or left < 5:
                     continue
                 try:
-                    cm = coacd.Mesh(pt["verts"], pt["tris"])
-                    parts_h = coacd.run_coacd(cm, threshold=0.015, max_convex_hull=18, seed=42)
+                    parts_h = coacd_with_timeout(pt["verts"], pt["tris"], min(30.0, left))
                     if parts_h:
                         pt["hulls"] = [(np.asarray(v, dtype=np.float64), np.asarray(f, dtype=np.int32)) for v, f in parts_h]
                 except Exception:
