@@ -29,7 +29,7 @@ from pathlib import Path
 from PIL import Image, ImageDraw
 
 PROCGEN_ROOT = Path("/Users/samuelzeller/conductor/procedural kit/procedural-modeling-cpp-9e41e9/procgen")
-PGM_BIN = PROCGEN_ROOT / "build-release" / "pgm"
+PGM_BIN = Path(os.environ.get("PGM_BIN") or os.environ.get("PGBENCH_PGM") or PROCGEN_ROOT / "build-release" / "pgm")
 RECIPES_DIR = PROCGEN_ROOT / "recipes"
 MUJOCO_AUDIT = Path("/Users/samuelzeller/conductor/procedural kit/model-bench/harness/mujoco_audit.py")
 BELL_TEST = Path(__file__).resolve().parent / "mujoco_bell_test.py"
@@ -397,6 +397,7 @@ def main():
     ap.add_argument("--gen", type=int, required=True)
     ap.add_argument("--model", choices=["carbon", "terra"], default="terra")
     ap.add_argument("--max-turns", type=int, default=28)
+    ap.add_argument("--max-cost-usd", type=float, default=0.0, help="stop after the turn that reaches this OpenRouter spend (0 = no cap); keeps the last valid build")
     ap.add_argument("--focus-note", default="")
     ap.add_argument("--mujoco", action="store_true", help="Enable MuJoCo 4.0 + CoACD physics tool & gating")
     ap.add_argument("--prev-xray", default="", help="Optional previous generation mujoco_xray.png to show agent")
@@ -549,6 +550,7 @@ def main():
     last_valid_metrics = None
     last_physics = None
     total_cost = 0.0
+    stopped_by_cost_cap = False
     final_summary = ""
     finished = False
 
@@ -818,6 +820,10 @@ def main():
 
         if finished:
             break
+        if args.max_cost_usd and total_cost >= args.max_cost_usd:
+            stopped_by_cost_cap = True
+            print(f"    [cost cap] ${total_cost:.4f} >= ${args.max_cost_usd:.2f}; stopping and keeping the last valid build")
+            break
 
     # If agent edited build.py on its final turn without calling preview, run one final verification check!
     if not last_valid_metrics:
@@ -867,6 +873,7 @@ def main():
         "effort": effort,
         "turns": turn,
         "costUsd": round(total_cost, 4),
+        "stoppedByCostCap": stopped_by_cost_cap,
         "metrics": last_valid_metrics,
         "summary": final_summary,
         "addedLines": sum(1 for l in diff_lines if l.startswith("+") and not l.startswith("+++")),

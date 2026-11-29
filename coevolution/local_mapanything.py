@@ -128,12 +128,16 @@ def pick_device(requested: str, mps_min_free_gb: float) -> tuple[str, str | None
         return "cpu", "MPS unavailable"
     free = available_ram_gb()
     if free == free and free < mps_min_free_gb:
-        return "cpu", f"only {free:.1f} GB RAM reclaimable (< {mps_min_free_gb:.0f} GB needed for MPS without swap thrash); using CPU with memory-mapped weights"
+        return "cpu", f"only {free:.1f} GB RAM reclaimable (< {mps_min_free_gb:.0f} GB wanted for MPS); using CPU with memory-mapped weights"
     return "mps", None
 
 
-def load_model(device: str, wd: Watchdog):
-    """Memory-lean load: no torch-hub encoder weights, no committed random init, mmap'd checkpoint."""
+def load_model(device: str, wd: Watchdog, half: bool | str = False):
+    """Memory-lean load: no torch-hub encoder weights, no committed random init, mmap'd checkpoint.
+
+    `half=True` (MPS + fp16) converts the weights to float16 while moving them to the device: 2.5 GB
+    instead of 4.9 GB of non-evictable memory, which is what lets MPS fit beside other apps on 16 GB.
+    """
     import torch
     from huggingface_hub import snapshot_download
     from mapanything.models import MapAnything
@@ -160,9 +164,40 @@ def load_model(device: str, wd: Watchdog):
         raise RuntimeError(f"checkpoint/model mismatch: unexpected={list(unexpected)[:4]} missing={truly_missing[:4]}")
     del state
     wd.mark("weights_mapped")
-    model = model.eval().to(device)
+    model = model.eval()
+    if half == "encoder":
+        # Only the DINOv2-g image encoder (the bulk of the weights) in float16; geometric encoders,
+        # multi-view transformer and heads stay float32 (all-float16 breaks the model's metric scale).
+        model = model.to(device)
+        model.encoder.to(dtype=torch.float16)
+
+        def _encoder_out_fp32(mod, args, out):
+            # hand float32 features to the rest of the model so its fusion buffers are float32 throughout
+            if hasattr(out, "features") and torch.is_tensor(out.features):
+                out.features = out.features.float()
+            if hasattr(out, "registers") and torch.is_tensor(getattr(out, "registers", None)):
+                out.registers = out.registers.float()
+            return out
+
+        model.encoder.register_forward_hook(_encoder_out_fp32)
+    else:
+        model = model.to(device=device, dtype=torch.float16) if half else model.to(device)
     for p in model.parameters():
         p.requires_grad_(False)
+    if half:
+        # Some inputs stay float32 inside the model (e.g. normalised camera translations). On MPS a
+        # float32 x float16 matmul does not raise: Metal aborts the process ("Destination NDArray and
+        # Accumulator NDArray cannot have different datatype"). Cast every weighted layer's floating
+        # inputs to that layer's weight dtype.
+        def _to_weight_dtype(mod, args):
+            w = getattr(mod, "weight", None)
+            if not (torch.is_tensor(w) and w.is_floating_point()):
+                return None
+            return tuple(a.to(w.dtype) if torch.is_tensor(a) and a.is_floating_point() and a.dtype != w.dtype else a for a in args)
+
+        for mod in model.modules():
+            if not list(mod.children()) and torch.is_tensor(getattr(mod, "weight", None)):
+                mod.register_forward_pre_hook(_to_weight_dtype)
     wd.mark("on_device")
     return model, torch
 
@@ -355,20 +390,52 @@ def run_inference(model, torch, preps, conditioning: str, precision: str, device
             view["depth_z"] = torch.from_numpy(p["anchor_S"][None].copy())    # (B, H, W); 0 = unconstrained
         views.append(view)
 
-    use_amp = precision == "fp16"
+    use_amp = precision == "fp16"          # "fp16-pure": half weights, autocast off (pure fp16 matmuls)
+    # Half-precision weights: MapAnything allocates its geometric-input buffers in the weights' dtype and
+    # then index-copies our float32 rays/depths/poses into them ("Index put requires ... Half ... Float").
+    # Cast the preprocessed inputs to the weights' dtype. fp16 depth spacing: 16 mm at 16-32 m, 2 mm at 2-4 m.
+    import mapanything.models.mapanything.model as ma_model
+
+    # inputs go to half only when ALL weights are half; with a half encoder alone the fusion buffers are float32
+    weight_dtype = torch.float16 if {p.dtype for p in model.parameters()} == {torch.float16} else torch.float32
+    orig_preprocess = ma_model.preprocess_input_views_for_inference
+    if weight_dtype != torch.float32:
+        def _preprocess_cast(vs):
+            out = orig_preprocess(vs)
+            for v in out:
+                for k in ("img", "ray_directions_cam", "depth_along_ray", "camera_pose_quats", "camera_pose_trans"):
+                    if k in v and torch.is_tensor(v[k]) and v[k].is_floating_point():
+                        v[k] = v[k].to(weight_dtype)
+            return out
+
+        ma_model.preprocess_input_views_for_inference = _preprocess_cast
+    # ...and the depth normaliser returns float32 whatever it is given; it feeds the other two
+    # weights-dtype buffers (depth and its norm factor), so keep its outputs in the input's dtype.
+    orig_norm_depth = ma_model.normalize_depth_using_non_zero_pixels
+    if weight_dtype != torch.float32:
+        def _norm_depth_cast(depth, *a, **k):
+            out = orig_norm_depth(depth, *a, **k)
+            cast = lambda t: t.to(depth.dtype) if torch.is_tensor(t) and t.is_floating_point() else t  # noqa: E731
+            return tuple(cast(o) for o in out) if isinstance(out, tuple) else cast(out)
+
+        ma_model.normalize_depth_using_non_zero_pixels = _norm_depth_cast
     fallback_notes: list[str] = []
     wd.mark("infer_start")
     t0 = time.time()
-    with warnings.catch_warnings(record=True) as caught, torch.no_grad():
-        warnings.simplefilter("always")
-        preds = model.infer(
-            views, memory_efficient_inference=True, minibatch_size=1,
-            use_amp=use_amp, amp_dtype="fp16",
-            apply_mask=True, mask_edges=True, use_multiview_confidence=True,
-            ignore_depth_inputs=(conditioning != "pose+depth"),
-        )
-        if device == "mps":
-            torch.mps.synchronize()
+    try:
+        with warnings.catch_warnings(record=True) as caught, torch.no_grad():
+            warnings.simplefilter("always")
+            preds = model.infer(
+                views, memory_efficient_inference=True, minibatch_size=1,
+                use_amp=use_amp, amp_dtype="fp16",
+                apply_mask=True, mask_edges=True, use_multiview_confidence=True,
+                ignore_depth_inputs=(conditioning != "pose+depth"),
+            )
+            if device == "mps":
+                torch.mps.synchronize()
+    finally:
+        ma_model.preprocess_input_views_for_inference = orig_preprocess
+        ma_model.normalize_depth_using_non_zero_pixels = orig_norm_depth
     infer_s = time.time() - t0
     wd.mark("infer_done")
     for w in caught:
@@ -422,7 +489,9 @@ def run_views_mode(args):
     wd = Watchdog(args.max_ram_gb, args.min_free_disk_gb)
     wd.start()
     device, auto_note = pick_device(args.device, args.mps_min_free_gb)
-    precision = args.precision if args.precision != "auto" else ("fp16" if device == "mps" else "fp32")
+    # auto = fp32 everywhere: on MPS, fp16 (autocast and/or half weights) currently dies in MapAnything with
+    # "Index put requires the source and destination dtypes match" and only wastes a load before the CPU rerun.
+    precision = args.precision if args.precision != "auto" else "fp32"
     if device == "cpu":
         precision = "fp32"
 
@@ -441,17 +510,25 @@ def run_views_mode(args):
         raw_peak = wd.peak
     else:
         t0 = time.time()
-        model, torch = load_model(device, wd)
+        half = ("encoder" if precision == "fp16-encoder" else True) if (device == "mps" and precision in ("fp16", "fp16-pure", "fp16-encoder") and not args.fp32_weights) else False
+        model, torch = load_model(device, wd, half=half)
         load_s = time.time() - t0
         used_device, device_note = device, auto_note
+        if half:
+            device_note = "; ".join(x for x in (auto_note, "weights held as float16 on MPS") if x)
         try:
             outs, infer_s, fallbacks = run_inference(model, torch, preps, args.conditioning, precision, device, wd)
         except (RuntimeError, NotImplementedError) as err:
-            if device == "cpu":
+            if device == "cpu" or args.no_cpu_fallback:
                 raise
             device_note = f"{device}/{precision} failed ({str(err)[:160]}); re-ran on cpu/fp32"
             print(f"[local_mapanything] {device_note}", file=sys.stderr)
             del model
+            import gc
+
+            gc.collect()
+            if hasattr(torch, "mps"):
+                torch.mps.empty_cache()
             model, torch = load_model("cpu", wd)
             used_device, precision = "cpu", "fp32"
             outs, infer_s, fallbacks = run_inference(model, torch, preps, args.conditioning, precision, "cpu", wd)
@@ -491,9 +568,16 @@ def run_views_mode(args):
         scale_lock = 1.0 / raw_ratio
         for q in per:
             q["z"] = np.where(q["ok"], q["z"] * scale_lock, q["z"]).astype(np.float32)
-    lf_r = int(round(args.lf_lock_px * preps[0]["G"] / 512.0))
+    # The lock radius is PHYSICAL (default 0.5 m on the surface): a fixed pixel radius that is right at
+    # a 20 m stand-off (16 px) shrinks to 7 cm at 3 m and starts erasing real features.
+    lf_r = 0
     for p, q in zip(preps, per):
         q["z_raw"] = q["z"].copy()
+        if args.lf_lock_px >= 0:
+            lf_r = int(round(args.lf_lock_px * p["G"] / 512.0))
+        else:
+            z_med = float(np.median(p["g"]["depth"][p["interior"]])) if p["interior"].any() else 10.0
+            lf_r = int(np.clip(round(args.lf_lock_m * p["K_G"][0, 0] / max(z_med, 0.1)), 4, p["G"] // 3))
         q["z"] = lf_lock(q["z"], q["ok"], p["g"]["depth"].astype(np.float32), p["fit"], lf_r)
 
     Ks = [p["K_G"] for p in preps]
@@ -588,7 +672,7 @@ def run_views_mode(args):
         "peak_ram_mb": round(raw_peak / 1e6, 1), "mps_driver_allocated_mb": mps_mb, "ramStagesMb": wd.stages,
         "interior_mae_mm": round(float(ia.mean()), 2) if ia.size else None,
         "interior_mae_before_lf_lock_mm": round(float(ra.mean()), 2) if ra.size else None,
-        "lfLockPx": lf_r,
+        "lfLockPx": lf_r, "lfLockM": args.lf_lock_m if args.lf_lock_px < 0 else None,
         "metricNoiseFloorMm": round(noise_floor, 2) if noise_floor is not None else None,
         "metricNoiseP90Mm": round(float(np.percentile(hd, 90)), 2) if hd.size else None,
         "structuralThresholdMm": STRUCT_THRESHOLD_M * 1000.0,
@@ -831,19 +915,24 @@ def main():
     ap.add_argument("--conditioning", choices=["pose+depth", "pose-only"], default="pose+depth")
     ap.add_argument("--holdout-frac", type=float, default=0.25, help="pose+depth: share of interior blocks withheld from the depth anchor to measure a held-out MAE")
     ap.add_argument("--device", choices=["auto", "mps", "cpu"], default="auto")
-    ap.add_argument("--precision", choices=["auto", "fp16", "fp32"], default="auto", help="auto = fp16 autocast on MPS (upstream default), fp32 on CPU")
+    ap.add_argument("--precision", choices=["auto", "fp16", "fp16-pure", "fp16-encoder", "fp32"], default="auto",
+                    help="auto/fp32 = correct. MPS experiments: fp16 and fp16-pure (all weights half) run ~4x faster but give a "
+                         "wrong metric scale (~0.46x) and ~20 deg pose drift; fp16-encoder needs >11.7 GB")
     ap.add_argument("--size", type=int, default=518)
     ap.add_argument("--conf-thr", type=float, default=0.5)
     ap.add_argument("--single-view-prior", type=float, default=0.25, help="confidence for pixels no second view can confirm or contradict")
     ap.add_argument("--mv-abs-thresh", type=float, default=0.04)
     ap.add_argument("--mv-rel-thresh", type=float, default=0.004)
     ap.add_argument("--out-suffix", default="", help="e.g. _poseonly to keep two conditionings side by side")
-    ap.add_argument("--lf-lock-px", type=float, default=16.0, help="radius (px at G=512) of the low-frequency lock to the blockout; 0 disables")
+    ap.add_argument("--lf-lock-m", type=float, default=0.5, help="radius on the surface, in metres, of the low-frequency lock to the blockout")
+    ap.add_argument("--lf-lock-px", type=float, default=-1.0, help="override the lock radius in pixels at G=512 (0 disables the lock)")
     ap.add_argument("--reuse-raw", action="store_true", help="skip inference and re-run post-processing on mapanything<suffix>_raw.npz")
     ap.add_argument("--no-scale-lock", action="store_true", help="pose-only: keep the network's own metric scale instead of one global scalar fitted to the blockout")
     ap.add_argument("--no-legacy", action="store_true", help="do not overwrite mogeNormal/mogeDepth/mogeValid/_metric_depth.npy")
     ap.add_argument("--max-ram-gb", type=float, default=12.0)
-    ap.add_argument("--mps-min-free-gb", type=float, default=9.0, help="--device auto picks MPS only with at least this much reclaimable RAM")
+    ap.add_argument("--mps-min-free-gb", type=float, default=10.0, help="--device auto picks MPS only with at least this much reclaimable RAM (fp32 on MPS peaks near 10 GB)")
+    ap.add_argument("--no-cpu-fallback", action="store_true", help="fail instead of re-running on CPU when the requested device errors (for device tests)")
+    ap.add_argument("--fp32-weights", action="store_true", help="MPS: keep float32 weights (4.9 GB) and use fp16 only for activations")
     ap.add_argument("--min-free-disk-gb", type=float, default=3.0)
     args = ap.parse_args()
     if args.mode == "views":

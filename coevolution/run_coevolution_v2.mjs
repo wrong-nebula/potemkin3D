@@ -24,7 +24,7 @@ const COEVO = path.join(ROOT, 'coevolution');
 const WEB_PREFIX = process.env.COEVO_WEB_PREFIX || '/coevolution-chapel-v2';
 const PUB = path.join(ROOT, 'public', WEB_PREFIX.replace(/^\/+/, ''));
 const STATE_PATH = path.join(PUB, 'state.json');
-const PGM_BIN = '/Users/samuelzeller/conductor/procedural kit/procedural-modeling-cpp-9e41e9/procgen/build-release/pgm';
+const PGM_BIN = process.env.PGM_BIN || '/Users/samuelzeller/conductor/procedural kit/procedural-modeling-cpp-9e41e9/procgen/build-release/pgm';
 const MJ_AUDIT = '/Users/samuelzeller/conductor/procedural kit/model-bench/harness/mujoco_audit.py';
 const BELL_TEST = path.join(COEVO, 'mujoco_bell_test.py');
 const MPS_PYTHON = '/Users/samuelzeller/conductor/procedural kit/model-bench/.venv-style/bin/python';
@@ -38,6 +38,10 @@ const DEPTH_BACKEND = (() => {
 })();
 const DEPTH_ARGS = DEPTH_BACKEND ? ['--depth-backend', DEPTH_BACKEND] : [];
 const IS_V3 = DEPTH_BACKEND === 'mapanything';
+// v3 runs write their own build scripts, meshes and agent workspaces (v3_gen*), never over the tracked v2_gen* files.
+const RUN_TAG = IS_V3 ? 'v3' : 'v2';
+// Optional per-generation sculptor spend cap (COEVO_SCULPT_MAX_USD); unset => unchanged v2 behaviour.
+const SCULPT_CAP_ARGS = process.env.COEVO_SCULPT_MAX_USD ? ['--max-cost-usd', String(process.env.COEVO_SCULPT_MAX_USD)] : [];
 const MAPANYTHING_PYTHON = process.env.MAPANYTHING_PYTHON || path.join(ROOT, '.venv-mapanything/bin/python');
 const GUIDES_PY = IS_V3 ? MAPANYTHING_PYTHON : MPS_PYTHON;
 const GUIDES_SCRIPT = IS_V3 ? 'local_mapanything.py' : 'local_neural_depth.py';
@@ -97,7 +101,7 @@ function exportAndVerify(buildPy, genIdx) {
   const aud = JSON.parse(execFileSync(PGM_BIN, ['audit', DOC_PATH, '--dangling'], { encoding: 'utf8' }));
   const swp = JSON.parse(execFileSync(PGM_BIN, ['sweep', DOC_PATH], { encoding: 'utf8' }));
 
-  const emeshPath = path.join(COEVO, `workspace_chapel/v2_gen${genIdx}.emesh`);
+  const emeshPath = path.join(COEVO, `workspace_chapel/${RUN_TAG}_gen${genIdx}.emesh`);
   const glbPath = path.join(gPub, 'model.glb');
   const detPath = path.join(gPub, 'details_0x8007.json');
   execFileSync(PGM_BIN, ['export', DOC_PATH, '--emesh', emeshPath], { encoding: 'utf8' });
@@ -332,8 +336,8 @@ async function main() {
     const gViews = path.join(gPub, 'views');
     const gProps = path.join(gPub, 'proposals');
     const gProj = path.join(gPub, 'projected');
-    const gWork = path.join(COEVO, `workspace_chapel/v2_gen${gen}_agent`);
-    const outBuild = path.join(COEVO, `v2_gen${gen}_grisons_chapel.py`);
+    const gWork = path.join(COEVO, `workspace_chapel/${RUN_TAG}_gen${gen}_agent`);
+    const outBuild = path.join(COEVO, `${RUN_TAG}_gen${gen}_grisons_chapel.py`);
     fs.mkdirSync(gPub, { recursive: true });
 
     updateState((st) => {
@@ -373,6 +377,7 @@ async function main() {
         '--gen', String(gen),
         '--model', 'terra',
         '--max-turns', gen === 1 ? '30' : '22',
+        ...SCULPT_CAP_ARGS,
         '--mujoco',
         '--prev-xray', prevXray,
         '--prev-physics', prevPhys,

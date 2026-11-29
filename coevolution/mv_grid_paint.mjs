@@ -30,6 +30,25 @@ const MPS_PYTHON = '/Users/samuelzeller/conductor/procedural kit/model-bench/.ve
 const MAPANYTHING_PYTHON = process.env.MAPANYTHING_PYTHON || path.join(ROOT, '.venv-mapanything/bin/python');
 const DEPTH_BACKENDS = ['depthpro2', 'depthanything', 'mapanything'];
 
+/** Launch Playwright's pinned Chromium; if that build is not installed, use one already in the local
+ *  Playwright cache (or COEVO_CHROMIUM_PATH) instead of failing. Never downloads a browser. */
+async function launchChromium(launchArgs) {
+  const explicit = process.env.COEVO_CHROMIUM_PATH;
+  if (explicit) return chromium.launch({ headless: true, executablePath: explicit, args: launchArgs });
+  try {
+    return await chromium.launch({ headless: true, args: launchArgs });
+  } catch (err) {
+    if (!/Executable doesn't exist/.test(String(err?.message))) throw err;
+    const cache = path.join(process.env.HOME || '', 'Library/Caches/ms-playwright');
+    const rank = (n) => Number(n.split('-').pop()) || 0;
+    const builds = fs.existsSync(cache) ? fs.readdirSync(cache).filter((n) => n.startsWith('chromium_headless_shell-')).sort((a, b) => rank(b) - rank(a)) : [];
+    const exe = builds.map((b) => path.join(cache, b, 'chrome-headless-shell-mac-arm64', 'chrome-headless-shell')).find((p) => fs.existsSync(p));
+    if (!exe) throw err;
+    console.error(`[mv_grid_paint] Playwright's pinned Chromium is not installed; using cached build ${exe}`);
+    return chromium.launch({ headless: true, executablePath: exe, args: launchArgs });
+  }
+}
+
 // Balanced 4-corner 360° 3/4 turnaround rig for Grisons Alpine Chapel (every corner sees 2 walls + roof + campanile!)
 export const MV_RIGS = {
   chapel: [
@@ -466,10 +485,7 @@ async function main() {
   });
   await server.listen();
   const baseUrl = server.resolvedUrls.local[0];
-  const browser = await chromium.launch({
-    headless: true,
-    args: ['--use-gl=angle', '--enable-webgl', '--ignore-gpu-blocklist', '--mute-audio'],
-  });
+  const browser = await launchChromium(['--use-gl=angle', '--enable-webgl', '--ignore-gpu-blocklist', '--mute-audio']);
 
   const views = [];
   let slotNames = [];
