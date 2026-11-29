@@ -254,6 +254,161 @@ def intrinsic_delight(albedo: np.ndarray, nrm_map: np.ndarray, cov_map: np.ndarr
     return out, (round(float(np.mean(corr_before)), 3) if corr_before else 0.0)
 
 
+def _measure_seam_step(albedo: np.ndarray, assigned_lbl: np.ndarray, painted_mask: np.ndarray) -> float:
+    """Mean RGB L2 step across MRF label seam boundaries (lower = smoother view transitions)."""
+    h_seam = (assigned_lbl[:, 1:] != assigned_lbl[:, :-1]) & painted_mask[:, 1:] & painted_mask[:, :-1]
+    v_seam = (assigned_lbl[1:, :] != assigned_lbl[:-1, :]) & painted_mask[1:, :] & painted_mask[:-1, :]
+    diffs = []
+    if h_seam.any():
+        diffs.append(np.linalg.norm(albedo[:, 1:][h_seam] - albedo[:, :-1][h_seam], axis=-1))
+    if v_seam.any():
+        diffs.append(np.linalg.norm(albedo[1:, :][v_seam] - albedo[:-1, :][v_seam], axis=-1))
+    if not diffs:
+        return 0.0
+    return round(float(np.mean(np.concatenate(diffs))), 4)
+
+
+def fuse_worldtrace_field_landmark(
+    landmark_albedo: np.ndarray,
+    assigned_lbl: np.ndarray,
+    painted_mask: np.ndarray,
+    per_view_samples: list,
+    view_admitted: list[bool],
+    ys: np.ndarray,
+    xs: np.ndarray,
+    tslots: np.ndarray,
+    nrm_map: np.ndarray,
+    slot_map: np.ndarray,
+    slot_names: list[str],
+    mrf_rgb: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, dict]:
+    """WorldTrace Combined `Field + Landmark` UV Projection:
+    - Landmark writer: verbatim MRF single-winner + Screened-Poisson low-frequency seam stitch
+      (100% sharp on high-frequency lettering, mullions, normal creases, and cross-view disagreements).
+    - Field writer: canonical per-slot lighting-normalized multi-view weighted average across
+      admitted overlapping views (suppresses per-view noise & directional shading seams on smooth walls/roofs).
+    - Per-texel Salience Gate α_landmark ∈ [0, 1] routes detail/disagreement texels to verbatim Landmark
+      and smooth multi-view redundant texels to canonical Field.
+    """
+    H, W = painted_mask.shape
+    seam_before = _measure_seam_step(landmark_albedo, assigned_lbl, painted_mask)
+    landmark_stitched = screened_poisson_stitch(landmark_albedo, assigned_lbl, painted_mask, mrf_rgb, iters=36)
+
+    # 1. Compute canonical per-slot global median RGB across all admitted view samples
+    n_slots = max(1, len(slot_names))
+    slot_global_med = np.full((n_slots, 3), 0.5, dtype=np.float32)
+    slot_samples_all: list[list[np.ndarray]] = [[] for _ in range(n_slots)]
+    for vi, samp in enumerate(per_view_samples):
+        if samp is None or not view_admitted[vi]:
+            continue
+        idx_v, cols, _ = samp
+        s_v = tslots[idx_v]
+        for sid in range(n_slots):
+            m = s_v == sid
+            if m.sum() >= 60:
+                slot_samples_all[sid].append(cols[m][:: max(1, int(m.sum() // 2000))])
+    for sid in range(n_slots):
+        if slot_samples_all[sid]:
+            slot_global_med[sid] = np.median(np.concatenate(slot_samples_all[sid], axis=0), axis=0)
+
+    # 2. Accumulate canonical lighting-normalized Field average & cross-view RGB std across admitted views
+    field_num = np.zeros((H, W, 3), dtype=np.float32)
+    field_sq = np.zeros((H, W, 3), dtype=np.float32)
+    field_den = np.zeros((H, W), dtype=np.float32)
+    view_cnt = np.zeros((H, W), dtype=np.uint8)
+
+    for vi, samp in enumerate(per_view_samples):
+        if samp is None or not view_admitted[vi]:
+            continue
+        idx_v, cols, w = samp
+        ay, ax = ys[idx_v], xs[idx_v]
+        s_v = tslots[idx_v]
+        norm_cols = cols.copy()
+        for sid in range(n_slots):
+            m = s_v == sid
+            if m.sum() >= 120:
+                v_med = np.median(cols[m], axis=0)
+                gain = np.clip(slot_global_med[sid] / np.maximum(v_med, 0.04), 0.75, 1.35)
+                norm_cols[m] = np.clip(cols[m] * gain[None, :], 0.0, 1.0)
+        field_num[ay, ax] += norm_cols * w[:, None]
+        field_sq[ay, ax] += (norm_cols * norm_cols) * w[:, None]
+        field_den[ay, ax] += w
+        view_cnt[ay, ax] += 1
+
+    has_multi = painted_mask & (view_cnt >= 2) & (field_den > 1e-6)
+    field_albedo = landmark_stitched.copy()
+    view_std = np.zeros((H, W), dtype=np.float32)
+    if has_multi.any():
+        mu = field_num[has_multi] / field_den[has_multi, None]
+        ex2 = field_sq[has_multi] / field_den[has_multi, None]
+        var = np.maximum(0.0, ex2 - mu * mu)
+        field_albedo[has_multi] = np.clip(mu, 0.0, 1.0)
+        view_std[has_multi] = np.sqrt(np.sum(var, axis=-1))
+
+    # 3. Compute per-texel Salience Gate α_landmark ∈ [0, 1]
+    lum = (0.299 * landmark_stitched[..., 0] + 0.587 * landmark_stitched[..., 1] + 0.114 * landmark_stitched[..., 2]).astype(np.float32)
+    photo_gx = np.zeros((H, W), dtype=np.float32)
+    photo_gy = np.zeros((H, W), dtype=np.float32)
+    photo_gx[:, 1:-1] = np.abs(lum[:, 2:] - lum[:, :-2]) * 0.5
+    photo_gy[1:-1, :] = np.abs(lum[2:, :] - lum[:-2, :]) * 0.5
+    photo_grad = np.sqrt(photo_gx * photo_gx + photo_gy * photo_gy)
+
+    nrm_gx = np.zeros((H, W), dtype=np.float32)
+    nrm_gy = np.zeros((H, W), dtype=np.float32)
+    nrm_gx[:, 1:-1] = np.linalg.norm(nrm_map[:, 2:, :] - nrm_map[:, :-2, :], axis=-1) * 0.5
+    nrm_gy[1:-1, :] = np.linalg.norm(nrm_map[2:, :, :] - nrm_map[:-2, :, :], axis=-1) * 0.5
+    nrm_crease = np.sqrt(nrm_gx * nrm_gx + nrm_gy * nrm_gy)
+
+    # Slot-based Landmark prior: signage, screens, metalwork, trims, and doors stay 100% verbatim crisp!
+    slot_prior = np.zeros((H, W), dtype=np.float32)
+    LM_KEYWORDS = ("sign", "screen", "glow", "cyan", "beacon", "iron", "bronze", "brass", "copper", "trim", "frame", "door", "window", "mullion")
+    for sid, sname in enumerate(slot_names):
+        s_low = sname.lower()
+        if any(k in s_low for k in LM_KEYWORDS):
+            slot_prior[slot_map == sid] = 0.52
+
+    salience = 2.4 * photo_grad + 0.85 * nrm_crease + 3.2 * view_std + slot_prior
+    t = np.clip((salience - 0.14) / (0.42 - 0.14), 0.0, 1.0)
+    alpha_lm = t * t * (3.0 - 2.0 * t)
+    # Single-view texels (or unpainted) stay 100% Landmark verbatim
+    alpha_lm = np.where(has_multi, alpha_lm, 1.0).astype(np.float32)
+
+    albedo_fused = np.where(
+        painted_mask[..., None],
+        alpha_lm[..., None] * landmark_stitched + (1.0 - alpha_lm[..., None]) * field_albedo,
+        landmark_stitched,
+    )
+
+    seam_after = _measure_seam_step(albedo_fused, assigned_lbl, painted_mask)
+
+    # Measure high-frequency Laplacian sharpness retention on Landmark texels (1.0 = zero ghosting!)
+    lm_sel = painted_mask & (alpha_lm >= 0.75)
+    sharp_ret = 1.0
+    if lm_sel[1:-1, 1:-1].sum() > 200:
+        lap_ref = np.abs(4.0 * lum[1:-1, 1:-1] - lum[:-2, 1:-1] - lum[2:, 1:-1] - lum[1:-1, :-2] - lum[1:-1, 2:])
+        lum_f = (0.299 * albedo_fused[..., 0] + 0.587 * albedo_fused[..., 1] + 0.114 * albedo_fused[..., 2]).astype(np.float32)
+        lap_fus = np.abs(4.0 * lum_f[1:-1, 1:-1] - lum_f[:-2, 1:-1] - lum_f[2:, 1:-1] - lum_f[1:-1, :-2] - lum_f[1:-1, 2:])
+        m_in = lm_sel[1:-1, 1:-1]
+        ref_e = float(np.mean(lap_ref[m_in]))
+        fus_e = float(np.mean(lap_fus[m_in]))
+        sharp_ret = round(float(fus_e / max(ref_e, 1e-6)), 3)
+
+    painted_cnt = max(1, int(painted_mask.sum()))
+    field_pct = round(float(((1.0 - alpha_lm)[painted_mask]).mean() * 100.0), 1)
+    landmark_pct = round(100.0 - field_pct, 1)
+    multi_pct = round(float(has_multi.sum() * 100.0 / painted_cnt), 1)
+
+    stats = {
+        "landmarkTexelPct": landmark_pct,
+        "fieldTexelPct": field_pct,
+        "multiViewOverlapPct": multi_pct,
+        "seamStepBefore": seam_before,
+        "seamStepAfter": seam_after,
+        "landmarkSharpnessRetention": sharp_ret,
+    }
+    return np.clip(albedo_fused, 0.0, 1.0), alpha_lm, stats
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--glb", required=True)
@@ -261,6 +416,9 @@ def main():
     ap.add_argument("--details", default=None)
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--atlas", type=int, default=2048)
+    ap.add_argument("--bison-gate", action="store_true", help="Run on-the-fly baseten/bison-1 admission gate if views.json lacks bisonAdmission")
+    ap.add_argument("--no-field-fusion", action="store_true", help="Disable WorldTrace Field+Landmark fusion (pure MRF Landmark ablation)")
+    ap.add_argument("--bake-glass", action="store_true", help="Bake glass slot triangles into the opaque UV atlas with glossy PBR sheen")
     args = ap.parse_args()
 
     out_dir = Path(args.out_dir)
@@ -271,7 +429,25 @@ def main():
     views = manifest["views"]
     view_slot_names = [s.lower() for s in manifest.get("slotNames", [])]
 
+    # Optional on-the-fly baseten/bison-1 pre-projection admission gate if requested and not already present
+    if args.bison_gate:
+        try:
+            from bison_gate import evaluate_painted_view_admission
+            for v in views:
+                if not v.get("bisonAdmission"):
+                    clay_p = views_dir / v["clay"]
+                    paint_p = views_dir / v["painted"]
+                    if clay_p.exists() and paint_p.exists():
+                        v["bisonAdmission"] = evaluate_painted_view_admission(
+                            clay_p, paint_p, view_id=v["id"], asset_name=views_dir.parent.parent.name,
+                        )
+        except Exception as e:
+            print(f"[bake_v2 bison-gate warn] {e}")
+
     opaque_tris, glass_tris = parse_glb(Path(args.glb))
+    if args.bake_glass and glass_tris:
+        opaque_tris = opaque_tris + glass_tris
+        glass_tris = []
     seen_tris = mark_seen_triangles(opaque_tris, views, views_dir)
     px_per_m = pack_visibility_weighted_charts(opaque_tris, seen_tris, args.atlas)
     pos_map, nrm_map, cov_map, slot_map, slot_names = rasterize_atlas_gbuff(opaque_tris, args.atlas)
@@ -289,10 +465,22 @@ def main():
     mrf_w = np.zeros((V_cnt, args.atlas // step, args.atlas // step), dtype=np.float32)
     mrf_rgb = np.zeros((V_cnt, args.atlas // step, args.atlas // step, 3), dtype=np.float32)
 
-    per_view_samples = []  # store (idx_v, cols, weight) for full-res MRF winner gather!
+    per_view_samples = []  # store (idx_v, cols, weight) for full-res MRF winner + Field fusion!
     view_ious = []
+    view_admitted = []
+    admitted_ids = []
+    rejected_ids = []
 
     for vi, v in enumerate(views):
+        bison_adm = v.get("bisonAdmission") or {}
+        is_adm = not (bison_adm.get("ok") and bison_adm.get("admitted") is False)
+        bison_w_mul = float(bison_adm.get("viewWeightMul", 1.0)) if bison_adm.get("ok") else 1.0
+        bison_w_mul = float(np.clip(bison_w_mul, 0.02, 1.25))
+        view_admitted.append(is_adm)
+        if is_adm:
+            admitted_ids.append(v["id"])
+        else:
+            rejected_ids.append(v["id"])
         V = np.array(v["viewMatrix"], dtype=np.float64).reshape((4, 4), order="F")
         P = np.array(v["projectionMatrix"], dtype=np.float64).reshape((4, 4), order="F")
         VP = P @ V
@@ -345,7 +533,7 @@ def main():
                 u_scale, v_scale = float(sx), float(sy)
                 u_shift, v_shift = float(fcx - gcx * sx), float(fcy - gcy * sy)
 
-        view_conf = (sil_iou ** 5) if sil_iou >= 0.68 else (0.02 * (sil_iou ** 3))
+        view_conf = ((sil_iou ** 5) if sil_iou >= 0.68 else (0.02 * (sil_iou ** 3))) * bison_w_mul
 
         clip = wp_h @ VP.T
         w_clip = clip[:, 3]
@@ -400,6 +588,15 @@ def main():
         cols = arr[py, px]
 
         not_sky = np.linalg.norm(cols - bg_col[None, :], axis=-1) > 0.055
+        # Guard dark Combine metal/iron slots against grazing-angle studio sky-gray backdrop bleed
+        is_dark_metal = np.zeros(len(idx_v), dtype=bool)
+        for sid, sname in enumerate(slot_names):
+            if any(k in sname.lower() for k in ("combine_steel", "iron", "steel", "citadel")):
+                is_dark_metal |= (tslots[idx_v] == sid)
+        if is_dark_metal.any():
+            lum_c = 0.299 * cols[:, 0] + 0.587 * cols[:, 1] + 0.114 * cols[:, 2]
+            sat_c = np.max(cols, axis=-1) - np.min(cols, axis=-1)
+            not_sky &= ~(is_dark_metal & (lum_c > 0.55) & (sat_c < 0.11))
         if not not_sky.any():
             per_view_samples.append(None)
             continue
@@ -450,19 +647,77 @@ def main():
     painted_mask = assigned_lbl >= 0
     painted_pct = float(painted_mask[ys, xs].mean() * 100.0) if len(ys) else 0.0
 
-    # Screened-Poisson Seamless Exposure/Color Stitch across MRF seam boundaries!
-    albedo = screened_poisson_stitch(albedo, assigned_lbl, painted_mask, mrf_rgb, iters=36)
+    # WorldTrace Combined `Field + Landmark` UV Projection + Screened-Poisson Stitch!
+    # Smooth redundant multi-view areas -> canonical lighting-normalized Field average;
+    # High-salience details / creases / signage / cross-view disagreements -> verbatim MRF Landmark!
+    if args.no_field_fusion:
+        seam_before = _measure_seam_step(albedo, assigned_lbl, painted_mask)
+        albedo = screened_poisson_stitch(albedo, assigned_lbl, painted_mask, mrf_rgb, iters=36)
+        seam_after = _measure_seam_step(albedo, assigned_lbl, painted_mask)
+        wt_stats = {
+            "landmarkTexelPct": 100.0,
+            "fieldTexelPct": 0.0,
+            "multiViewOverlapPct": 0.0,
+            "seamStepBefore": seam_before,
+            "seamStepAfter": seam_after,
+            "landmarkSharpnessRetention": 1.0,
+        }
+        alpha_lm = np.ones((args.atlas, args.atlas), dtype=np.float32)
+    else:
+        albedo, alpha_lm, wt_stats = fuse_worldtrace_field_landmark(
+            albedo,
+            assigned_lbl,
+            painted_mask,
+            per_view_samples,
+            view_admitted,
+            ys,
+            xs,
+            tslots,
+            nrm_map,
+            slot_map,
+            slot_names,
+            mrf_rgb,
+        )
+        # Compact 512px diagnostic mask (Gold = Verbatim Landmark, Teal = Canonical Field, Charcoal = Unpainted)
+        mask_rgb = np.zeros((args.atlas, args.atlas, 3), dtype=np.uint8)
+        a_p = alpha_lm[painted_mask]
+        mask_rgb[painted_mask, 0] = np.clip((0.12 + 0.85 * a_p) * 255.0, 0, 255).astype(np.uint8)
+        mask_rgb[painted_mask, 1] = np.clip((0.62 + 0.22 * a_p) * 255.0, 0, 255).astype(np.uint8)
+        mask_rgb[painted_mask, 2] = np.clip((0.68 * (1.0 - a_p) + 0.14) * 255.0, 0, 255).astype(np.uint8)
+        Image.fromarray(mask_rgb).resize((512, 512), Image.Resampling.BILINEAR).save(out_dir / "landmark_field_mask.png")
 
     # Intrinsic Directional Delighting (strips baked directional shadows so Three.js relighting is crisp!)
     albedo, delight_std = intrinsic_delight(albedo, nrm_map, painted_mask.astype(np.uint8), slot_map, len(slot_names))
 
-    # Fill unseen interior texels with each slot's clean median painted color
-    for sid in range(len(slot_names)):
+    # Lift crushed-black shadows on dark Combine alloy / iron slots so etched panel seams stay readable under PBR lighting
+    for sid, sname in enumerate(slot_names):
+        s = sname.lower()
+        if any(k in s for k in ("combine_steel", "iron", "steel", "citadel")):
+            m = (slot_map == sid) & painted_mask
+            if m.any():
+                albedo[m] = np.clip(0.11 + 0.89 * albedo[m], 0.11, 1.0)
+
+    # Fill unseen interior/occluded texels with slot-appropriate clean median painted color (never flat white-gray on metal/glow!)
+    for sid, sname in enumerate(slot_names):
+        s = sname.lower()
         sm = (slot_map[ys, xs] == sid)
         unp = sm & (~painted_mask[ys, xs])
         if unp.any():
             ps = sm & painted_mask[ys, xs]
-            fc = np.median(albedo[ys[ps], xs[ps]], axis=0) if ps.any() else np.array([0.55, 0.53, 0.50], dtype=np.float32)
+            if "glow" in s:
+                fc = np.array([0.15, 0.44, 0.58], dtype=np.float32)
+            elif ps.any():
+                fc = np.median(albedo[ys[ps], xs[ps]], axis=0)
+                if any(k in s for k in ("combine_steel", "iron", "steel")):
+                    # Guard against sky-gray bleed contaminating metallic fallback
+                    fc = np.clip(fc, [0.14, 0.17, 0.21], [0.34, 0.39, 0.45]).astype(np.float32)
+            else:
+                if any(k in s for k in ("combine_steel", "iron", "steel")):
+                    fc = np.array([0.23, 0.28, 0.34], dtype=np.float32)
+                elif any(k in s for k in ("slate", "tile")):
+                    fc = np.array([0.28, 0.31, 0.35], dtype=np.float32)
+                else:
+                    fc = np.array([0.52, 0.50, 0.47], dtype=np.float32)
             albedo[ys[unp], xs[unp]] = fc
 
     albedo_u8 = np.clip(albedo * 255.0, 0, 255).astype(np.uint8)
@@ -497,13 +752,17 @@ def main():
         s = sname.lower()
         m = slot_map == sid
         if any(k in s for k in ("bronze", "brass", "copper")):
-            rough[m], metal[m] = 0.38, 0.85
+            rough[m], metal[m] = 0.42, 0.78
         elif any(k in s for k in ("iron", "steel", "metal")):
-            rough[m], metal[m] = (0.46, 0.42) if "painted" in s else (0.36, 0.80)
+            rough[m], metal[m] = (0.50, 0.40) if "painted" in s else (0.48, 0.62)
+        elif "glass" in s or "glazing" in s:
+            rough[m], metal[m] = 0.14, 0.22
+        elif "glow" in s:
+            rough[m], metal[m] = 0.24, 0.12
         elif any(k in s for k in ("slate", "tile")):
-            rough[m] = 0.70
+            rough[m] = 0.82
         elif any(k in s for k in ("timber", "wood", "oak")):
-            rough[m] = 0.68
+            rough[m] = 0.72
     orm_u8 = dilate_atlas(np.clip(np.stack([ao, rough, metal], axis=-1) * 255.0, 0, 255).astype(np.uint8), cov_map > 0, iters=6)
     Image.fromarray(orm_u8).save(out_dir / "orm.png")
 
@@ -512,7 +771,7 @@ def main():
     # Measure seam boundary ratio before/after for telemetry!
     seam_edges = int(((assigned_lbl[:, 1:] != assigned_lbl[:, :-1]) & painted_mask[:, 1:] & painted_mask[:, :-1]).sum())
     receipt = {
-        "baker": "v2-mrf-poisson-delight-seen",
+        "baker": "v2.5-worldtrace-field-landmark-bison" if not args.no_field_fusion else "v2-mrf-poisson-delight-seen",
         "atlas": args.atlas,
         "pxPerM": round(px_per_m, 1),
         "seenTriPct": round(float(seen_tris.mean() * 100.0), 1) if len(seen_tris) else 0.0,
@@ -520,7 +779,10 @@ def main():
         "glassTriangles": len(glass_tris),
         "paintedPct": round(painted_pct, 2),
         "viewSilhouetteIous": view_ious,
+        "admittedViews": admitted_ids,
+        "rejectedViews": rejected_ids,
         "mrfSeamEdges": seam_edges,
+        "worldtraceFusion": wt_stats,
         "delightDirectionalStd": delight_std,
         "details0x8007Fused": len(details_list),
         "slots": slot_names,

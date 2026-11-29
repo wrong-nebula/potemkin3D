@@ -20,6 +20,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 import { createServer } from 'vite';
+import { evaluatePaintedViewAdmission } from './bison_gate.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const OPENROUTER_IMG_ENDPOINT = 'https://openrouter.ai/api/v1/images';
@@ -45,6 +46,48 @@ export const MV_RIGS = {
     { id: 'v1-sw', label: 'South-West 3/4 (Sails & West)', pos: [-15.8, 9.2, 18.6], target: [0.0, 6.6, 0.0], fov: 44 },
     { id: 'v2-nw', label: 'North-West 3/4 (Fantail & West)', pos: [-15.8, 9.2, -18.6], target: [0.0, 6.6, 0.0], fov: 44 },
     { id: 'v3-ne', label: 'North-East 3/4 (Fantail & East)', pos: [15.8, 9.2, -18.6], target: [0.0, 6.6, 0.0], fov: 44 },
+  ],
+  city17: [
+    { id: 'v0-se', label: 'South-East 3/4 (Portal & Combine Clamp)', pos: [15.2, 8.2, 16.4], target: [0.4, 5.2, 0.0], fov: 44 },
+    { id: 'v1-sw', label: 'South-West 3/4 (Portal & West Facade)',   pos: [-15.0, 8.2, 16.4], target: [-0.2, 5.2, 0.0], fov: 44 },
+    { id: 'v2-nw', label: 'North-West 3/4 (Rear & Clerestory)',      pos: [-15.0, 8.2, -16.4], target: [-0.2, 5.2, 0.0], fov: 44 },
+    { id: 'v3-ne', label: 'North-East 3/4 (Combine Tower & Rear)',   pos: [15.2, 8.2, -16.4], target: [0.4, 5.2, 0.0], fov: 44 },
+  ],
+  city17_obelisk: [
+    { id: 'v0-se', label: 'South-East 3/4 (Breencast Front & Plinth)', pos: [13.8, 9.4, 16.8], target: [0.0, 6.4, 0.0], fov: 44 },
+    { id: 'v1-sw', label: 'South-West 3/4 (Breencast & Planters)',     pos: [-13.8, 9.4, 16.8], target: [0.0, 6.4, 0.0], fov: 44 },
+    { id: 'v2-nw', label: 'North-West 3/4 (Power Trunk & Rear Clamp)', pos: [-13.8, 9.4, -16.8], target: [0.0, 6.4, 0.0], fov: 44 },
+    { id: 'v3-ne', label: 'North-East 3/4 (Junction Box & Apex)',      pos: [13.8, 9.4, -16.8], target: [0.0, 6.4, 0.0], fov: 44 },
+  ],
+  city17_smart_wall: [
+    { id: 'v0-se', label: 'South-East 3/4 (Checkpoint & East APC)',   pos: [23.5, 11.2, 24.5], target: [0.0, 3.0, 0.5], fov: 44 },
+    { id: 'v1-sw', label: 'South-West 3/4 (Checkpoint & West Wing)',  pos: [-23.5, 11.2, 24.5], target: [0.0, 3.0, 0.5], fov: 44 },
+    { id: 'v2-nw', label: 'North-West 3/4 (Rear Struts & Gantry)',    pos: [-23.5, 11.2, -24.5], target: [0.0, 3.0, 0.5], fov: 44 },
+    { id: 'v3-ne', label: 'North-East 3/4 (Catwalk & Scanner Dish)',  pos: [23.5, 11.2, -24.5], target: [0.0, 3.0, 0.5], fov: 44 },
+  ],
+  city17_citadel: [
+    { id: 'v0-se', label: 'South-East 3/4 (Lower Skirt & Monolith)',  pos: [215.0, 128.0, 265.0], target: [0.0, 114.0, 0.0], fov: 44 },
+    { id: 'v1-sw', label: 'South-West 3/4 (Buttresses & Core Slits)', pos: [-215.0, 128.0, 265.0], target: [0.0, 114.0, 0.0], fov: 44 },
+    { id: 'v2-nw', label: 'North-West 3/4 (Rear Spine & Spire)',      pos: [-215.0, 128.0, -265.0], target: [0.0, 114.0, 0.0], fov: 44 },
+    { id: 'v3-ne', label: 'North-East 3/4 (Armor Sheaths & Needle)',  pos: [215.0, 128.0, -265.0], target: [0.0, 114.0, 0.0], fov: 44 },
+  ],
+  city17_substation: [
+    { id: 'v0-se', label: 'South-East 3/4 (Portal & Mansard)',        pos: [15.4, 8.6, 16.4], target: [0.0, 5.4, 0.0], fov: 44 },
+    { id: 'v1-sw', label: 'South-West 3/4 (Ochre Facade & Dormers)',  pos: [-15.4, 8.6, 16.4], target: [0.0, 5.4, 0.0], fov: 44 },
+    { id: 'v2-nw', label: 'North-West 3/4 (Rear & Chimneys)',         pos: [-15.4, 8.6, -16.4], target: [0.0, 5.4, 0.0], fov: 44 },
+    { id: 'v3-ne', label: 'North-East 3/4 (East Flank & Turbine Bay)', pos: [15.4, 8.6, -16.4], target: [0.0, 5.4, 0.0], fov: 44 },
+  ],
+  city17_hotel: [
+    { id: 'v0-se', label: 'South-East 3/4 (Portico & Breencast)',     pos: [17.8, 10.4, 19.2], target: [0.0, 6.8, 0.0], fov: 44 },
+    { id: 'v1-sw', label: 'South-West 3/4 (Balconies & Pediment)',    pos: [-17.8, 10.4, 19.2], target: [0.0, 6.8, 0.0], fov: 44 },
+    { id: 'v2-nw', label: 'North-West 3/4 (Rear Wing & Roof)',        pos: [-17.8, 10.4, -19.2], target: [0.0, 6.8, 0.0], fov: 44 },
+    { id: 'v3-ne', label: 'North-East 3/4 (Tower & Combine Clamp)',   pos: [17.8, 10.4, -19.2], target: [0.0, 6.8, 0.0], fov: 44 },
+  ],
+  city17_dome_block: [
+    { id: 'v0-se', label: 'South-East 3/4 (Cupola Corner & Shops)',   pos: [18.8, 11.2, 20.2], target: [0.0, 7.2, 0.0], fov: 44 },
+    { id: 'v1-sw', label: 'South-West 3/4 (Rotunda & Tenement)',      pos: [-18.8, 11.2, 20.2], target: [0.0, 7.2, 0.0], fov: 44 },
+    { id: 'v2-nw', label: 'North-West 3/4 (Rear Wing & Chimneys)',    pos: [-18.8, 11.2, -20.2], target: [0.0, 7.2, 0.0], fov: 44 },
+    { id: 'v3-ne', label: 'North-East 3/4 (East Flank & Balconies)',  pos: [18.8, 11.2, -20.2], target: [0.0, 7.2, 0.0], fov: 44 },
   ],
 };
 
@@ -96,6 +139,91 @@ const MV_PROMPTS = {
       'weathered warm-grey coastal stone masonry octagonal lower base with dressed limestone quoins and arched portal, richly weathered oak cantilevered wrap-around reefing gallery and struts, hand-split silver-brown cedar wood shingles across the tapered octagonal smock tower and boat-shaped cap, verdigris copper crest trim, weathered timber and black-iron 4-blade lattice windmill sails with cream canvas rolls at the front cap and rear fantail wheel, forged iron lanterns and hardware, clear dark leaded glass inside every deep boolean window reveal, and carved stone millstones at the base. ' +
       'Follow 100% of the exact geometry already present in all four panels; plain neutral overcast grey studio backdrop.',
   },
+  city17: {
+    discover:
+      'STRICT 2x2 FOUR-VIEW ARCHITECTURAL TURNAROUND RETEXTURING. Keep the exact 2x2 grid layout, exact 4 camera angles, exact silhouettes, exact borders, and exact pixel positions of all four panels—DO NOT merge panels, DO NOT rotate or zoom any panel! ' +
+      'Transform the four material-coded blockout views of this single Half-Life 2 early-game City 17 Eastern European Trainstation Concourse & Grafted Combine Overwatch Checkpoint (Viktor Antonov Sofia/Belgrade industrial realism invaded by alien brutalist Combine architecture) into four cohesive unedited documentary photographs taken in soft, even cool overcast Eastern European daylight with neutral exposure and zero harsh cast shadows: ' +
+      'main historic railway hall in weathered dark red-brown Eastern European brickwork with worn cream-grey limestone plinth, rusticated corner quoins, moulded stringcourse cornices, tall white-framed arched multi-pane casement windows with recessed dark glass, grand front arched entrance portal with heavy steel-framed double doors and stone pediment entablature, oxidized standing-seam grey zinc pitched roof with raised glass clerestory skylight monitor, brick chimneys, and an ornate weathered stone & dark patinated copper domed corner cupola turret; ' +
+      'brutally bolted and grafted directly onto the east/right masonry flank (visible in top-left and bottom-right panels!): a stark alien dark blue-grey matte gunmetal Combine Smart-Barrier buttress tower & telescoping armored wall clamp with heavy hydraulic struts, vertical ribbed armor plates, narrow glowing pale-cyan observation slits, cantilevered Overwatch Breencast monitor screen displaying a muted pale-cyan monochrome broadcast, surveillance camera pods, PA loudspeaker horns, galvanized rainwater downspouts, and faded Cyrillic signage ("СИТИ-17"). ' +
+      'Keep all four panels 100% consistent in brick/stone/gunmetal color, architectural scale, and plain neutral overcast grey studio backdrop with no surrounding city, sky clouds, trees, or people.',
+    faithful:
+      'STRICT 2x2 FOUR-VIEW ARCHITECTURAL TURNAROUND RETEXTURING. Keep the exact 2x2 grid layout, exact 4 camera angles, exact silhouettes, and exact pixel coordinates of all four panels—DO NOT move, zoom, or alter any geometry! ' +
+      'Turn these four material-coded views of the Half-Life 2 City 17 Trainstation Concourse & Combine Overwatch Checkpoint into four cohesive unedited documentary photographs in soft, even cool overcast Eastern European daylight (no harsh cast shadows): ' +
+      'weathered dark red-brown Eastern European brickwork with stained cream-grey limestone plinth, quoins, cornices, and pediments, oxidized standing-seam grey zinc roof and raised glass clerestory skylight, dark patinated copper cupola dome, dark matte blue-grey gunmetal Combine ribbed Smart-Barrier armor clamp, hydraulic struts, Breencast monitor housing with pale-cyan glow, Overwatch cameras, forged iron security grilles and rainwater downspouts, and recessed dark leaded glass inside every deep boolean window reveal. ' +
+      'Follow 100% of the exact geometry already present in all four panels; plain neutral overcast grey studio backdrop.',
+  },
+  city17_obelisk: {
+    discover:
+      'STRICT 2x2 FOUR-VIEW ARCHITECTURAL TURNAROUND RETEXTURING. Keep the exact 2x2 grid layout, exact 4 camera angles, exact silhouettes, exact borders, and exact pixel positions of all four panels—DO NOT move, zoom, or alter any geometry! ' +
+      'Transform the four material-coded views of this Half-Life 2 City 17 Central Plaza Civic Obelisk Monument invaded by a Combine Breencast Clamp into four cohesive unedited documentary photographs in soft, even cool overcast Eastern European daylight (no harsh cast shadows): ' +
+      'weathered pale grey-beige stepped granite and carved limestone plinth with rusticated quoins, oxidized dark bronze memorial plaques and civic medallions, low stone corner planters and wrought-iron chain stanchions, tapered rain-streaked grey concrete obelisk shaft and pyramidion cap, violently clamped near the upper shaft by a brutalist dark matte blue-grey gunmetal Combine armored monitor chassis with angled sun visor, flanking speaker pods, diagonal black-iron cable conduits, rear power junction box, antenna mast, and glowing pale-cyan monochrome Breencast propaganda screen. ' +
+      'Keep all four panels 100% consistent on a plain neutral overcast grey studio backdrop.',
+    faithful:
+      'STRICT 2x2 FOUR-VIEW ARCHITECTURAL TURNAROUND RETEXTURING. Keep the exact 2x2 grid layout, exact 4 camera angles, exact silhouettes, and exact pixel coordinates of all four panels—DO NOT move, zoom, or alter any geometry! ' +
+      'Turn these four material-coded views of the Half-Life 2 City 17 Central Plaza Breencast Obelisk into four cohesive unedited documentary photographs in soft, even cool overcast Eastern European daylight: ' +
+      'stained grey-beige limestone plinth steps and corner quoins, weathered grey concrete tapered obelisk shaft with carved stone bands, patinated dark bronze plaques and crests, matte dark blue-grey gunmetal Combine clamp housing, angled visor hood, camera pods, black-iron conduits and stanchions, and pale-cyan illuminated Breencast display screen. ' +
+      'Follow 100% of the exact geometry already present in all four panels; plain neutral overcast grey studio backdrop.',
+  },
+  city17_smart_wall: {
+    discover:
+      'STRICT 2x2 FOUR-VIEW ARCHITECTURAL TURNAROUND RETEXTURING. Keep the exact 2x2 grid layout, exact 4 camera angles, exact silhouettes, exact borders, and exact pixel positions of all four panels—DO NOT move, zoom, or alter any geometry! ' +
+      'Transform the four material-coded views of this Half-Life 2 City 17 Combine Smart-Barrier Perimeter Wall, Checkpoint Gantry, Overwatch Catwalk & Parked Combine APCs into four cohesive unedited documentary photographs in soft, even cool overcast Eastern European daylight (no harsh cast shadows): ' +
+      'interlocking towering dark blue-grey matte gunmetal alien Combine Smart-Barrier armor slabs with chipped industrial edge wear, hydraulic foot buttresses, vertical forged iron rib plates, serrated crest fins, central checkpoint gantry with PA horns and scanner turrets, rear industrial steel catwalk and parabolic dish, weathered grey concrete Jersey blast blocks, and two angular dark slate-blue armored Combine APCs with rugged black rubber tires, roof pulse turrets, and glowing pale-cyan visor slits and status beacons. ' +
+      'Keep all four panels 100% consistent on a plain neutral overcast grey studio backdrop.',
+    faithful:
+      'STRICT 2x2 FOUR-VIEW ARCHITECTURAL TURNAROUND RETEXTURING. Keep the exact 2x2 grid layout, exact 4 camera angles, exact silhouettes, and exact pixel coordinates of all four panels—DO NOT move, zoom, or alter any geometry! ' +
+      'Turn these four material-coded views of the Half-Life 2 City 17 Combine Smart-Barrier Perimeter Wall & APC Checkpoint into four cohesive unedited documentary photographs in bright, even overcast Eastern European daylight (readable midtones, NO crushed pitch-black shadows): ' +
+      'weathered medium slate-blue brushed gunmetal Combine armor monoliths with crisp bolted panel seams and chipped steel edges, dark gunmetal hydraulic ribs, overhead steel catwalk and scanner dish, weathered concrete Jersey blast barriers, detailed slate-blue armored Combine APCs with matte rubber tires, and illuminated pale-cyan Overwatch monitor screens and status slits. ' +
+      'Follow 100% of the exact geometry already present in all four panels; plain neutral overcast grey studio backdrop.',
+  },
+  city17_citadel: {
+    discover:
+      'STRICT 2x2 FOUR-VIEW ARCHITECTURAL TURNAROUND RETEXTURING. Keep the exact 2x2 grid layout, exact 4 camera angles, exact silhouettes, exact borders, and exact pixel positions of all four panels—DO NOT move, zoom, or alter any geometry! ' +
+      'Transform the four material-coded views of this colossal Half-Life 2 Combine Citadel Megatower into four cohesive unedited architectural documentary views in cool overcast Eastern European daylight (no harsh cast shadows): ' +
+      'monolithic dark blue-grey gunmetal and matte black-steel brutalist alien megastructure with colossal splayed armored base buttresses, dense vertical structural ribs, constricted skeletal steel throat, massive overhanging upper armor sheaths, overlapping dark alloy chevrons, cantilevered docking booms, razor-sharp twin upper spire prongs and central needle, accented with crisp narrow glowing pale-cyan vertical energy conduits and horizontal reactor core slits. ' +
+      'Keep all four panels 100% consistent on a plain neutral overcast grey studio backdrop.',
+    faithful:
+      'STRICT 2x2 FOUR-VIEW ARCHITECTURAL TURNAROUND RETEXTURING. Keep the exact 2x2 grid layout, exact 4 camera angles, exact silhouettes, and exact pixel coordinates of all four panels—DO NOT move, zoom, or alter any geometry! ' +
+      'Turn these four material-coded views of the Half-Life 2 Combine Citadel Megatower into four cohesive unedited architectural documentary views in cool overcast Eastern European daylight: ' +
+      'dark matte slate-blue gunmetal armor plating with subtle industrial panel lines, dark forged steel structural ribs and throat trusses, weathered metallic chevrons and docking arms, and crisp glowing pale-cyan vertical conduit strips and upper core vents. ' +
+      'Follow 100% of the exact geometry already present in all four panels; plain neutral overcast grey studio backdrop.',
+  },
+  city17_substation: {
+    discover:
+      'STRICT 2x2 FOUR-VIEW ARCHITECTURAL TURNAROUND RETEXTURING. Keep the exact 2x2 grid layout, exact 4 camera angles, exact silhouettes, exact borders, and exact pixel positions of all four panels—DO NOT move, zoom, or alter any geometry! ' +
+      'Transform the four material-coded views of this Half-Life 2 City 17 Warm-Ochre Corner Substation into four cohesive unedited documentary photographs in soft, even cool overcast Eastern European daylight (no harsh cast shadows): ' +
+      'three-storey weathered warm-ochre and peeling mustard-cream Eastern European plaster facades over a stained grey ashlar limestone plinth, classical stone cornices and quoins, recessed dark wood casement windows with dark reflective glazing, dark oxidized standing-seam zinc mansard roof with dormer hoods and brick chimneys, galvanized rainwater downspouts, black wrought-iron security grilles, and bolted dark blue-grey Combine electrical conduits and surveillance boxes. ' +
+      'Keep all four panels 100% consistent on a plain neutral overcast grey studio backdrop.',
+    faithful:
+      'STRICT 2x2 FOUR-VIEW ARCHITECTURAL TURNAROUND RETEXTURING. Keep the exact 2x2 grid layout, exact 4 camera angles, exact silhouettes, and exact pixel coordinates of all four panels—DO NOT move, zoom, or alter any geometry! ' +
+      'Turn these four material-coded views of the Half-Life 2 City 17 Warm-Ochre Corner Substation into four cohesive unedited documentary photographs in soft, even cool overcast Eastern European daylight: ' +
+      'weathered warm-ochre lime plaster walls, stained grey limestone plinth and cornices, dark oxidized zinc mansard roof and dormers, brick chimneys, weathered dark timber window frames with dark recessed glass, black iron grilles and downspouts, and dark gunmetal Combine junction boxes with pale-cyan status LEDs. ' +
+      'Follow 100% of the exact geometry already present in all four panels; plain neutral overcast grey studio backdrop.',
+  },
+  city17_hotel: {
+    discover:
+      'STRICT 2x2 FOUR-VIEW ARCHITECTURAL TURNAROUND RETEXTURING. Keep the exact 2x2 grid layout, exact 4 camera angles, exact silhouettes, exact borders, and exact pixel positions of all four panels—DO NOT move, zoom, or alter any geometry! ' +
+      'Transform the four material-coded views of this Half-Life 2 City 17 Post-Soviet Concrete-Panel Hotel with Red Rooftop Signboard & Vertical HOTEL Blade into four cohesive unedited documentary photographs in soft, even cool overcast Eastern European daylight (no harsh cast shadows): ' +
+      'weathered cool grey precast Soviet concrete wall panels with stained limestone horizontal spandrel bands and concrete parapet, dark recessed multi-pane casement windows with iron frames, exterior wall-mounted AC condenser boxes, weathered steel entrance canopy, cantilevered vertical corner HOTEL blade sign, iconic rusted dark red steel rooftop signboard bearing pale Cyrillic block letters КССГ braced by iron struts, rooftop concrete elevator penthouse, galvanized TV antenna mast, and dark matte gunmetal Combine surveillance boxes. ' +
+      'Keep all four panels 100% consistent on a plain neutral overcast grey studio backdrop.',
+    faithful:
+      'STRICT 2x2 FOUR-VIEW ARCHITECTURAL TURNAROUND RETEXTURING. Keep the exact 2x2 grid layout, exact 4 camera angles, exact silhouettes, and exact pixel coordinates of all four panels—DO NOT move, zoom, or alter any geometry! ' +
+      'Turn these four material-coded views of the Half-Life 2 City 17 Post-Soviet Concrete-Panel Hotel into four cohesive unedited documentary photographs in soft, even cool overcast Eastern European daylight: ' +
+      'weathered precast grey concrete panels, stained limestone spandrels, dark recessed glazed windows, dark rusted steel entrance canopy and vertical HOTEL blade sign, faded red rooftop billboard with pale Cyrillic letters КССГ, concrete rooftop elevator penthouse, iron antenna mast, and dark gunmetal AC units and Combine sensor boxes. ' +
+      'Follow 100% of the exact geometry already present in all four panels; plain neutral overcast grey studio backdrop.',
+  },
+  city17_dome_block: {
+    discover:
+      'STRICT 2x2 FOUR-VIEW ARCHITECTURAL TURNAROUND RETEXTURING. Keep the exact 2x2 grid layout, exact 4 camera angles, exact silhouettes, exact borders, and exact pixel positions of all four panels—DO NOT move, zoom, or alter any geometry! ' +
+      'Transform the four material-coded views of this Half-Life 2 City 17 Modernist Dome Corner & Adjoining Tenement Block into four cohesive unedited documentary photographs in soft, even cool overcast Eastern European daylight (no harsh cast shadows): ' +
+      'weathered off-white tiled modernist curved corner rotunda crowned by a dark patinated ribbed copper cupola dome and limestone rooftop balustrades, adjoining a soot-stained cool grey Eastern European masonry tenement wing with projecting black wrought-iron balconies, ground-floor weathered canvas/metal shop awnings, recessed dark multi-pane windows, tall red-brick chimneys, galvanized downspouts, and bolted dark gunmetal Combine utility boxes. ' +
+      'Keep all four panels 100% consistent on a plain neutral overcast grey studio backdrop.',
+    faithful:
+      'STRICT 2x2 FOUR-VIEW ARCHITECTURAL TURNAROUND RETEXTURING. Keep the exact 2x2 grid layout, exact 4 camera angles, exact silhouettes, and exact pixel coordinates of all four panels—DO NOT move, zoom, or alter any geometry! ' +
+      'Turn these four material-coded views of the Half-Life 2 City 17 Modernist Dome Corner & Tenement Block into four cohesive unedited documentary photographs in soft, even cool overcast Eastern European daylight: ' +
+      'weathered off-white glazed ceramic corner tiles, dark patinated ribbed copper cupola dome, cool grey masonry tenement walls, limestone balustrades and cornices, black wrought-iron balconies, dark recessed glazing, weathered brick chimneys, and dark gunmetal Combine conduit boxes. ' +
+      'Follow 100% of the exact geometry already present in all four panels; plain neutral overcast grey studio backdrop.',
+  },
 };
 
 function parseArgs(argv) {
@@ -122,22 +250,130 @@ function loadOpenRouterKey() {
   throw new Error('OpenRouter API key not found');
 }
 
-async function callSeedreamGrid(gridInputPath, prompt, seed, outPath) {
-  const apiKey = loadOpenRouterKey();
-  const tmpJpg = `${gridInputPath}.in.jpg`;
+function encodeGridJpegUrl(imgPath, maxDim = 1536, quality = 94) {
+  const tmpJpg = `${imgPath}.${process.pid}.${Date.now()}.in.jpg`;
   execFileSync('python3', [
     '-c',
-    `from PIL import Image; im=Image.open(${JSON.stringify(gridInputPath)}).convert('RGB'); im.thumbnail((1536,1536), Image.Resampling.LANCZOS); im.save(${JSON.stringify(tmpJpg)}, 'JPEG', quality=94)`,
+    `from PIL import Image; im=Image.open(${JSON.stringify(imgPath)}).convert('RGB'); im.thumbnail((${maxDim},${maxDim}), Image.Resampling.LANCZOS); im.save(${JSON.stringify(tmpJpg)}, 'JPEG', quality=${quality})`,
   ]);
-  const refUrl = `data:image/jpeg;base64,${fs.readFileSync(tmpJpg).toString('base64')}`;
+  const url = `data:image/jpeg;base64,${fs.readFileSync(tmpJpg).toString('base64')}`;
   try { fs.unlinkSync(tmpJpg); } catch {}
+  return url;
+}
+
+/**
+ * WorldTrace-Landmark Bank helpers:
+ * Never chain painted outputs Gen k-1 -> Gen k (which accumulates drift/blur).
+ * Instead, freeze the canonical scene-entry painted 2x2 grid ONCE into `<assetPubDir>/landmark_grid.png`
+ * + `landmark_bank.json` and pass that verbatim frozen landmark alongside every subsequent Gen k geometry grid.
+ */
+function resolveAssetPubDir(outDir) {
+  // Typical layout: <assetPubDir>/gen<k>/views -> parent of parent is <assetPubDir>
+  const genDir = path.dirname(outDir);
+  if (/^gen\d+$/i.test(path.basename(genDir))) {
+    return path.dirname(genDir);
+  }
+  return genDir;
+}
+
+function loadOrBootstrapLandmark(assetPubDir, explicitLandmark, genIdx, views) {
+  if (explicitLandmark && fs.existsSync(explicitLandmark)) {
+    return { gridPath: path.resolve(explicitLandmark), bankPath: null, tilesDir: null, sourceGen: 0, bootstrapped: false };
+  }
+  const bankPath = path.join(assetPubDir, 'landmark_bank.json');
+  const gridPath = path.join(assetPubDir, 'landmark_grid.png');
+  const tilesDir = path.join(assetPubDir, 'landmark_tiles');
+  if (fs.existsSync(gridPath) && fs.existsSync(bankPath)) {
+    try {
+      const bank = JSON.parse(fs.readFileSync(bankPath, 'utf8'));
+      return { gridPath, bankPath, tilesDir, sourceGen: bank.sourceGen ?? 0, bootstrapped: false, bank };
+    } catch {}
+  }
+  // If running Gen >= 1 on an asset whose Gen 0 was already painted before Landmark Bank existed, bootstrap from Gen 0 once!
+  if (genIdx > 0) {
+    const gen0Grid = path.join(assetPubDir, 'gen0', 'views', 'mv_grid_painted.png');
+    if (fs.existsSync(gen0Grid)) {
+      fs.copyFileSync(gen0Grid, gridPath);
+      fs.mkdirSync(tilesDir, { recursive: true });
+      for (const v of views) {
+        const gen0Tile = path.join(assetPubDir, 'gen0', 'views', v.painted);
+        if (fs.existsSync(gen0Tile)) {
+          fs.copyFileSync(gen0Tile, path.join(tilesDir, `${v.id}.png`));
+        }
+      }
+      const bank = {
+        schema: 'worldtrace-frozen-landmark-v1',
+        sourceGen: 0,
+        frozenAt: new Date().toISOString(),
+        bootstrappedFromGen0: true,
+        gridFile: 'landmark_grid.png',
+        tiles: Object.fromEntries(views.map((v) => [v.id, `landmark_tiles/${v.id}.png`])),
+      };
+      fs.writeFileSync(bankPath, JSON.stringify(bank, null, 2));
+      console.log(`  [WorldTrace-Landmark] Bootstrapped frozen canonical landmark from Gen 0 -> ${gridPath}`);
+      return { gridPath, bankPath, tilesDir, sourceGen: 0, bootstrapped: true, bank };
+    }
+  }
+  return null;
+}
+
+function freezeLandmarkBank(assetPubDir, gridOutPath, outDir, views, genIdx, meanIou, bisonSummary) {
+  const bankPath = path.join(assetPubDir, 'landmark_bank.json');
+  const gridPath = path.join(assetPubDir, 'landmark_grid.png');
+  const tilesDir = path.join(assetPubDir, 'landmark_tiles');
+  if (fs.existsSync(gridPath) && fs.existsSync(bankPath)) {
+    return null; // Already frozen verbatim — NEVER overwrite!
+  }
+  fs.mkdirSync(tilesDir, { recursive: true });
+  fs.copyFileSync(gridOutPath, gridPath);
+  for (const v of views) {
+    const src = path.join(outDir, v.painted);
+    if (fs.existsSync(src)) {
+      fs.copyFileSync(src, path.join(tilesDir, `${v.id}.png`));
+    }
+  }
+  const bank = {
+    schema: 'worldtrace-frozen-landmark-v1',
+    sourceGen: genIdx,
+    frozenAt: new Date().toISOString(),
+    meanSilhouetteIou: +meanIou.toFixed(3),
+    bisonMeanQuality: bisonSummary?.meanQuality ?? null,
+    gridFile: 'landmark_grid.png',
+    tiles: Object.fromEntries(views.map((v) => [v.id, `landmark_tiles/${v.id}.png`])),
+  };
+  fs.writeFileSync(bankPath, JSON.stringify(bank, null, 2));
+  console.log(`  [WorldTrace-Landmark] Froze canonical scene-entry landmark (Gen ${genIdx}, IoU=${meanIou.toFixed(3)}) -> ${gridPath}`);
+  return bank;
+}
+
+function buildLandmarkAnchoredPrompt(basePrompt, hasLandmark) {
+  if (!hasLandmark) return basePrompt;
+  return (
+    'WORLDTRACE FROZEN LANDMARK ANCHORING: ' +
+    'Image 1 is the EXACT current 2x2 3D geometry turnaround sheet whose silhouettes, camera angles, borders, and newly sculpted architectural details you MUST preserve pixel-for-pixel in all four quadrants. ' +
+    'Image 2 is the FROZEN canonical visual-identity landmark of this exact building—match Image 2s exact masonry/concrete color, roof patina, metal finish, weathering, and signage palette verbatim across all 4 quadrants while faithfully painting every newly sculpted 3D detail present in Image 1 without drifting palette or shifting silhouettes. ' +
+    basePrompt
+  );
+}
+
+async function callSeedreamGrid(gridInputPath, prompt, seed, outPath, landmarkGridPath = null) {
+  const apiKey = loadOpenRouterKey();
+  const geoRefUrl = encodeGridJpegUrl(gridInputPath, 1536, 94);
+  const refs = [{ type: 'image_url', image_url: { url: geoRefUrl } }];
+  let usingLandmarkRef = false;
+  if (landmarkGridPath && fs.existsSync(landmarkGridPath)) {
+    refs.push({ type: 'image_url', image_url: { url: encodeGridJpegUrl(landmarkGridPath, 1024, 90) } });
+    usingLandmarkRef = true;
+  }
 
   let lastErr;
-  for (let attempt = 1; attempt <= 3; attempt++) {
+  let activeRefs = refs;
+  let activePrompt = prompt;
+  for (let attempt = 1; attempt <= 4; attempt++) {
     try {
       const res = await fetch(OPENROUTER_IMG_ENDPOINT, {
         method: 'POST',
-        signal: AbortSignal.timeout(180000),
+        signal: AbortSignal.timeout(85000),
         headers: {
           Authorization: `Bearer ${apiKey}`,
           'Content-Type': 'application/json',
@@ -146,17 +382,26 @@ async function callSeedreamGrid(gridInputPath, prompt, seed, outPath) {
         },
         body: JSON.stringify({
           model: SEEDREAM_MODEL,
-          prompt,
+          prompt: activePrompt,
           resolution: '2K',
           aspect_ratio: '1:1',
           output_format: 'png',
           n: 1,
           seed,
-          input_references: [{ type: 'image_url', image_url: { url: refUrl } }],
+          input_references: activeRefs,
         }),
       });
       const text = await res.text();
-      if (!res.ok) throw new Error(`OpenRouter Seedream 5.5 HTTP ${res.status}: ${text.slice(0, 400)}`);
+      if (!res.ok) {
+        // If multi-reference is ever rejected with 400/422, gracefully fall back to single-reference mode.
+        if (usingLandmarkRef && activeRefs.length > 1 && (res.status === 400 || res.status === 422)) {
+          console.warn(`  [WorldTrace-Landmark] Multi-ref HTTP ${res.status}, falling back to single geometry reference`);
+          activeRefs = [refs[0]];
+          usingLandmarkRef = false;
+          continue;
+        }
+        throw new Error(`OpenRouter Seedream 5.5 HTTP ${res.status}: ${text.slice(0, 400)}`);
+      }
       const json = JSON.parse(text);
       const item = json.data?.[0];
       if (item?.b64_json) {
@@ -167,7 +412,7 @@ async function callSeedreamGrid(gridInputPath, prompt, seed, outPath) {
       } else {
         throw new Error(`No image in response: ${text.slice(0, 240)}`);
       }
-      return { costUsd: Number(json.usage?.cost ?? 0.043) };
+      return { costUsd: Number(json.usage?.cost ?? 0.043), usedLandmarkRef: usingLandmarkRef };
     } catch (err) {
       lastErr = err;
       if (attempt < 3) {
@@ -293,17 +538,40 @@ async function main() {
     st.activeStage = `Gen ${genIdx}: Painting ALL 4 360° views simultaneously via 2×2 Synchronized Seedream 5.5 Grid ($0.043!)`;
   });
 
-  // 3. Paint the ENTIRE 2x2 grid in ONE shared-attention Seedream 5.5 call + verify per-tile Silhouette IoU!
+  // 3. WorldTrace Frozen Landmark Anchoring + 2x2 Synchronized Seedream 5.5 Paint + Bison-1 View Admission Gate!
+  const assetPubDir = resolveAssetPubDir(outDir);
+  const useLandmark = !args['no-landmark'];
+  const useBisonGate = !args['no-bison-gate'];
+  const maxTries = Math.max(1, Number(args['max-tries'] ?? (useBisonGate ? 2 : 1)));
+  const landmarkInfo = useLandmark ? loadOrBootstrapLandmark(assetPubDir, args.landmark, genIdx, views) : null;
+  const landmarkGridPath = landmarkInfo?.gridPath || null;
+  const anchoredPrompt = buildLandmarkAnchoredPrompt(prompt, Boolean(landmarkGridPath));
+
+  if (landmarkGridPath) {
+    console.log(`  [WorldTrace-Landmark] Anchoring Gen ${genIdx} against frozen Gen ${landmarkInfo.sourceGen} landmark: ${path.basename(landmarkGridPath)}`);
+  }
+
   let totalCost = 0;
+  let bisonCostUsd = 0;
+  let bestRankScore = -1e9;
   let bestMeanIou = -1;
   let bestGridBuf = null;
   let bestIous = [];
+  let bestAdmissions = [];
+  let usedLandmarkRef = false;
 
-  for (let tryIdx = 0; tryIdx < 1; tryIdx++) {
+  for (let tryIdx = 0; tryIdx < maxTries; tryIdx++) {
     const t0 = Date.now();
     const tmpGrid = path.join(outDir, `mv_grid_try${tryIdx}.png`);
-    const r = await callSeedreamGrid(gridInPath, prompt, 2026 + genIdx * 53 + tryIdx * 17, tmpGrid);
+    const r = await callSeedreamGrid(
+      gridInPath,
+      anchoredPrompt,
+      2026 + genIdx * 53 + tryIdx * 17,
+      tmpGrid,
+      landmarkGridPath,
+    );
     totalCost += r.costUsd;
+    usedLandmarkRef = Boolean(r.usedLandmarkRef);
 
     // Split 2x2 grid & measure per-tile Silhouette IoU against each tile's exact geo_nrm.bin!
     const pySplit = `
@@ -335,22 +603,83 @@ print(json.dumps(ious))
     const splitRes = execFileSync('python3', ['-c', pySplit, tmpGrid, outDir, JSON.stringify(views)], { encoding: 'utf8' });
     const ious = JSON.parse(splitRes.trim().split('\n').pop());
     const meanIou = ious.reduce((a, b) => a + b, 0) / ious.length;
-    console.log(`  [2x2 MV-Grid try ${tryIdx + 1}] ${((Date.now() - t0) / 1000).toFixed(1)}s ($${r.costUsd.toFixed(3)}) | per-tile IoUs=${JSON.stringify(ious)} (mean=${meanIou.toFixed(3)})`);
-    if (meanIou > bestMeanIou) {
+
+    // Pre-Projection View Admission Gate (`baseten/bison-1`, maxConcurrency <= 3, ~$0.00022/view)
+    let admissions = [];
+    let rejectedCount = 0;
+    let meanAdmissionScore = 3.5;
+    if (useBisonGate) {
+      admissions = await Promise.all(
+        views.map((v) => {
+          const lmTile = landmarkInfo?.tilesDir ? path.join(landmarkInfo.tilesDir, `${v.id}.png`) : null;
+          return evaluatePaintedViewAdmission({
+            clayPath: path.join(outDir, v.clay),
+            paintedPath: path.join(outDir, `${v.id}_try.png`),
+            landmarkTilePath: lmTile && fs.existsSync(lmTile) ? lmTile : null,
+            viewId: v.id,
+            assetName: rigName,
+          });
+        }),
+      );
+      const tryBisonCost = admissions.reduce((s, a) => s + Number(a?.costUsd || 0), 0);
+      bisonCostUsd += tryBisonCost;
+      totalCost += tryBisonCost;
+      rejectedCount = admissions.filter((a) => a && a.ok && !a.admitted).length;
+      const validScores = admissions.filter((a) => typeof a?.admissionScore === 'number').map((a) => a.admissionScore);
+      meanAdmissionScore = validScores.length ? validScores.reduce((a, b) => a + b, 0) / validScores.length : 3.5;
+      const admSummary = admissions.map((a) => `${a.viewId}:${a.action}(q=${a.qualityScore ?? '?'},drift=${a.probabilities?.majorPoseDrift ?? '?'})`).join(' ');
+      console.log(`  [bison-1 View Gate try ${tryIdx + 1}] rejected=${rejectedCount}/${views.length} ($${tryBisonCost.toFixed(5)}) | ${admSummary}`);
+    }
+
+    const rankScore = meanAdmissionScore + 2.2 * meanIou - 0.9 * rejectedCount;
+    console.log(
+      `  [2x2 MV-Grid try ${tryIdx + 1}] ${((Date.now() - t0) / 1000).toFixed(1)}s ($${r.costUsd.toFixed(3)}, lmRef=${usedLandmarkRef}) | per-tile IoUs=${JSON.stringify(ious)} (mean=${meanIou.toFixed(3)})`,
+    );
+    if (rankScore > bestRankScore) {
+      bestRankScore = rankScore;
       bestMeanIou = meanIou;
       bestGridBuf = fs.readFileSync(tmpGrid);
       bestIous = ious;
+      bestAdmissions = admissions;
       for (const v of views) {
         fs.copyFileSync(path.join(outDir, `${v.id}_try.png`), path.join(outDir, v.painted));
       }
     }
     try { fs.unlinkSync(tmpGrid); } catch {}
-    if (meanIou >= 0.78) break;
+    // Stop early when views pass bison admission with <=1 rejection (or IoU >= 0.78 when bison gate is off)
+    if (useBisonGate ? rejectedCount === 0 && meanAdmissionScore >= 2.8 : meanIou >= 0.78) break;
   }
+
   fs.writeFileSync(gridOutPath, bestGridBuf);
   for (let i = 0; i < views.length; i++) {
     views[i].silhouetteIou = bestIous[i];
+    if (bestAdmissions[i]) {
+      views[i].bisonAdmission = bestAdmissions[i];
+    }
     try { fs.unlinkSync(path.join(outDir, `${views[i].id}_try.png`)); } catch {}
+  }
+
+  const bisonSummary = bestAdmissions.length
+    ? {
+        model: bestAdmissions.find((a) => a?.model)?.model || 'baseten/bison-1',
+        admittedCount: bestAdmissions.filter((a) => a?.admitted !== false).length,
+        rejectedCount: bestAdmissions.filter((a) => a?.ok && a.admitted === false).length,
+        flagProcgenCount: bestAdmissions.filter((a) => a?.action === 'flag_procgen').length,
+        meanQuality: +(
+          bestAdmissions.reduce((s, a) => s + Number(a?.qualityScore ?? 3.5), 0) / bestAdmissions.length
+        ).toFixed(3),
+        maxPoseDrift: +Math.max(...bestAdmissions.map((a) => Number(a?.probabilities?.majorPoseDrift ?? 0))).toFixed(3),
+        maxLandmarkDrift: +Math.max(...bestAdmissions.map((a) => Number(a?.probabilities?.landmarkDrift ?? 0))).toFixed(3),
+        costUsd: +bisonCostUsd.toFixed(6),
+      }
+    : null;
+
+  // Freeze canonical scene-entry landmark on Gen 0 (or first run if no bank exists yet and >= 2 views admitted)
+  let frozenNow = null;
+  if (useLandmark && !landmarkGridPath && (genIdx === 0 || args['freeze-landmark'])) {
+    if (!bisonSummary || bisonSummary.admittedCount >= 2) {
+      frozenNow = freezeLandmarkBank(assetPubDir, gridOutPath, outDir, views, genIdx, bestMeanIou, bisonSummary);
+    }
   }
 
   fs.writeFileSync(
@@ -362,6 +691,13 @@ print(json.dumps(ious))
       slotNames,
       meanSilhouetteIou: +bestMeanIou.toFixed(3),
       paintCostUsd: +totalCost.toFixed(4),
+      worldtraceLandmark: {
+        anchored: usedLandmarkRef,
+        sourceGen: landmarkInfo?.sourceGen ?? (frozenNow ? genIdx : null),
+        frozenThisRound: Boolean(frozenNow),
+        landmarkGridUrl: (usedLandmarkRef || frozenNow) ? `${webPrefix}/landmark_grid.png` : null,
+      },
+      bisonAdmissionSummary: bisonSummary,
       views,
     }, null, 2),
   );
@@ -372,12 +708,21 @@ print(json.dumps(ious))
     if (g) {
       g.mvGridPainted = `${webPrefix}/gen${genIdx}/views/mv_grid_painted.png`;
       g.meanSilhouetteIou = +bestMeanIou.toFixed(3);
+      g.worldtraceLandmark = {
+        anchored: usedLandmarkRef,
+        sourceGen: landmarkInfo?.sourceGen ?? (frozenNow ? genIdx : null),
+        frozenThisRound: Boolean(frozenNow),
+      };
+      if (bisonSummary) g.bisonAdmissionSummary = bisonSummary;
       for (const v of views) {
         const gv = g.views?.find((x) => x.id === v.id);
-        if (gv) gv.painted = `${webPrefix}/gen${genIdx}/views/${v.painted}`;
+        if (gv) {
+          gv.painted = `${webPrefix}/gen${genIdx}/views/${v.painted}`;
+          if (v.bisonAdmission) gv.bisonAdmission = v.bisonAdmission;
+        }
       }
     }
-    st.activeStage = `Gen ${genIdx}: Running Apple Silicon MPS Depth-Anything-V2 Neural Depth + Analytical Normals ($0)`;
+    st.activeStage = `Gen ${genIdx}: Running Apple Silicon MPS DepthPro2-S Neural Depth + Analytical Normals ($0)`;
   });
 
   // 4. Run Upgrade #6: Apple Depth Pro 2 (`apple/DepthPro2-B`) Native MPS Metric Depth + Analytical 3D Normals ($0!)
