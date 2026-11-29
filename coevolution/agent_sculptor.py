@@ -444,7 +444,7 @@ def main():
         ms = p.get("metricSpecs")
         if ms is not None:
             keys = ("protrusion_m", "recess_m", "width_m", "depth_m", "height_m", "z_base_m", "z_top_m", "clearance_above_ground_m",
-                    "slope_deg", "multiview_conf", "p90_abs_delta_mm", "is_protrusion", "is_recess")
+                    "slope_deg", "multiview_conf", "p90_abs_delta_mm", "is_protrusion", "is_recess", "above_noise_floor", "resolvable_threshold_mm")
             proposals_brief[-1]["metricSpecs"] = {k: ms.get(k) for k in keys} if ms.get("measured") else {"measured": False, "multiview_conf": ms.get("multiview_conf")}
 
     metric_note = ""
@@ -457,7 +457,9 @@ def main():
             "Example: `g.let('porch_proj', 0.62)`, `g.let('porch_w', 1.84)`, `g.let('porch_z', 2.31)`.\n"
             "TIER_2 proposals (|p90 delta| > 15 mm) must become real parametric kitlib CAD geometry at those dimensions (never displaced vertices). "
             "TIER_1 proposals (<= 15 mm) stay 0x8007 SDF details; the baker also folds their relief into the Metric POM height map. "
-            "A proposal with `measured: false` or `multiview_conf` < 0.5 is unconfirmed single-view paint: do not build geometry for it.\n\n"
+            "A proposal with `measured: false` or `multiview_conf` < 0.5 is unconfirmed single-view paint: do not build geometry for it. "
+            "When `above_noise_floor` is false the displacement is smaller than `resolvable_threshold_mm` (3x this run's depth noise): "
+            "treat its numbers as rough estimates, not measurements.\n\n"
         )
 
     def bump_state(fn):

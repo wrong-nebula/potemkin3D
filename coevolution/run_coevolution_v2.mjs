@@ -46,6 +46,20 @@ const MAPANYTHING_PYTHON = process.env.MAPANYTHING_PYTHON || path.join(ROOT, '.v
 const GUIDES_PY = IS_V3 ? MAPANYTHING_PYTHON : MPS_PYTHON;
 const GUIDES_SCRIPT = IS_V3 ? 'local_mapanything.py' : 'local_neural_depth.py';
 
+/** Generic brief for generations >= 3 (the gen-1/gen-2 briefs request specific features that exist by then). */
+function laterFocusNote(gen) {
+  return (
+    `CO-EVOLUTION GENERATION ${gen} — RESIDUAL CLOSURE AND CRAFT REFINEMENT (GRISONS ALPINE CHAPEL):\n` +
+    'Keep ALL 12 true `meshBoolean` arched openings, the hollow nave, `physicsScore == 100` (0 clips) and `spinTest.freeSpin == True` on `chapel-bell`. ' +
+    'Do not remove or simplify anything earlier generations built.\n' +
+    'Work from the attached proposals, largest first: close the remaining differences between the painted target views and the current geometry. ' +
+    'Use a proposal\'s `metricSpecs` numbers only when `above_noise_floor` is true; otherwise they are inside the depth noise band, so size the element from the painted views and existing datums instead.\n' +
+    'Prefer refinement over new elements: reveal and sill depths, eave and verge overhangs, ridge and cornice profiles, roof slab courses, door and window surrounds, plinth courses; ' +
+    'use 0x8007 surface details for anything shallower than a few centimetres.\n' +
+    'Call `physics_check(xray=True, export_mjcf=True)` and verify `passed == True` and `spinTest.freeSpin == True` before calling `finish`.'
+  );
+}
+
 /** v3: copy MapAnything proposal metrics into the Observatory state (no-op on v2 runs). */
 function recordV3ProposalMetrics(genIdx, propsDir) {
   if (!IS_V3) return;
@@ -169,7 +183,9 @@ function exportAndVerify(buildPy, genIdx) {
 }
 
 async function main() {
-  const totalGens = 2;
+  // COEVO_TOTAL_GENS (default 2) and COEVO_RESUME_FROM_GEN (continue an existing run at that generation).
+  const totalGens = Number(process.env.COEVO_TOTAL_GENS || 2);
+  const resumeFrom = Number(process.env.COEVO_RESUME_FROM_GEN || 0);
   fs.mkdirSync(PUB, { recursive: true });
 
   const initState = {
@@ -211,7 +227,16 @@ async function main() {
     initState.pipelineVersion = 'coevolution-v3-mapanything';
     initState.depthBackend = 'mapanything';
   }
-  fs.writeFileSync(STATE_PATH, JSON.stringify(initState, null, 2));
+  if (resumeFrom > 0) {
+    // Extend the existing run instead of starting over: keep its generations, add the new ones.
+    const st = JSON.parse(fs.readFileSync(STATE_PATH, 'utf8'));
+    for (let i = st.generations.length; i <= totalGens; i++) st.generations.push(initState.generations[i]);
+    st.status = 'running';
+    st.updatedAt = new Date().toISOString();
+    fs.writeFileSync(STATE_PATH, JSON.stringify(st, null, 2));
+  } else {
+    fs.writeFileSync(STATE_PATH, JSON.stringify(initState, null, 2));
+  }
 
   // =========================================================================
   // GEN 0: Semantic-Crease 2x2 Synchronized Grid -> MPS Neural Depth -> 3D Visual Hull -> Baker v2
@@ -221,6 +246,7 @@ async function main() {
   const gen0Views = path.join(gen0Pub, 'views');
   const gen0Props = path.join(gen0Pub, 'proposals');
   const gen0Proj = path.join(gen0Pub, 'projected');
+  if (resumeFrom <= 0) {
   fs.mkdirSync(gen0Pub, { recursive: true });
   fs.copyFileSync(gen0Build, path.join(gen0Pub, 'build.py'));
 
@@ -322,6 +348,8 @@ async function main() {
     g.status = 'complete';
   });
 
+  }
+
   // =========================================================================
   // CO-EVOLUTION GENERATIONS 1 .. 2
   // =========================================================================
@@ -331,7 +359,27 @@ async function main() {
   let prevPhys = path.join(gen0Pub, 'mujoco_audit.json');
   let prevTargetV0 = path.join(gen0Views, 'v0-se_klein.png');
 
-  for (let gen = 1; gen <= totalGens; gen++) {
+  if (resumeFrom > 0) {
+    const pg = resumeFrom - 1;
+    const pPub = path.join(PUB, `gen${pg}`);
+    prevBuild = pg === 0 ? gen0Build : path.join(COEVO, `${RUN_TAG}_gen${pg}_grisons_chapel.py`);
+    prevPropsDir = path.join(pPub, 'proposals');
+    prevXray = path.join(pPub, 'mujoco_xray.png');
+    prevPhys = path.join(pPub, 'mujoco_audit.json');
+    prevTargetV0 = path.join(pPub, 'views', 'v0-se_klein.png');
+    if (!fs.existsSync(prevBuild)) throw new Error(`cannot resume: ${prevBuild} not found`);
+    // The earlier run treated generation pg as its last one and skipped its sculpting guides.
+    const pj = JSON.parse(fs.readFileSync(path.join(prevPropsDir, 'proposals.json'), 'utf8'));
+    if (!pj.sheets?.elementGuides) {
+      await runCmd(
+        GUIDES_PY,
+        [path.join(COEVO, GUIDES_SCRIPT), '--mode', 'guides', '--views-dir', path.join(pPub, 'views'), '--proposals-dir', prevPropsDir, '--max-guides', '4'],
+        `Gen ${pg} · Sculpting guides (resume)`,
+      );
+    }
+  }
+
+  for (let gen = resumeFrom > 0 ? resumeFrom : 1; gen <= totalGens; gen++) {
     const gPub = path.join(PUB, `gen${gen}`);
     const gViews = path.join(gPub, 'views');
     const gProps = path.join(gPub, 'proposals');
@@ -360,6 +408,8 @@ async function main() {
           '5. **Deep-Reveal Valser Stone Lancet Sills + Glass-Clear Iron Mullions** (`gap >= 0.003 m` in front of recessed arched glass -> 0 MuJoCo clips!).\n' +
           '6. **Authentic Engadin `0x8007` Incised Sgraffito & Tower Clock**: Incised corner & arch sgraffito borders, tower dial clock markings/hands below the south belfry arch, and forged iron strap hinges + rivets on the larch entrance door!\n' +
           'Call `physics_check(xray=True, export_mjcf=True)` and verify BOTH `passed == True` (100/100, 0 clips) AND `spinTest.freeSpin == True` before calling `finish`!'
+        : gen >= 3
+        ? laterFocusNote(gen)
         : 'CO-EVOLUTION v2 GENERATION 2 — FINE GRISONS ALPINE CRAFT & FINAL RESIDUAL CLOSURE:\n' +
           'Keep ALL 12 boolean openings, `physicsScore == 100` (0 clips), AND `spinTest.freeSpin == True` on `chapel-bell`!\n' +
           'Add: (1) Sculpted **forged wrought-iron & SDS glass alpine entrance lantern sconce** beside the front portal, (2) **chamfered Valser stone buttress quoins** anchoring the nave & campanile corners, (3) **sculpted gilded bronze clock dial ring & relief hands** cleanly seated on the south tower face (0 clips!), (4) **timber belfry acoustic sill boards** & enriched `0x8007` Engadin sgraffito + stone plinth tooling. Verify `preview` + `physics_check(xray=True)` green before `finish`!';
