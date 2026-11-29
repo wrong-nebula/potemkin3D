@@ -26,6 +26,24 @@ import numpy as np
 from PIL import Image
 
 from bake_generation import parse_glb, rasterize_atlas_gbuff, dilate_atlas, eval_0x8007_relief, write_projected_glb
+import mapanything_metrics as mm  # v3; a no-op when the *_mapanything_*.npy maps are absent
+
+
+def masked_box_blur(val: np.ndarray, w: np.ndarray, radius: int, passes: int = 2) -> np.ndarray:
+    """Normalised (coverage-aware) box blur: low-pass inside UV islands without bleeding across gutters."""
+    num, den = (val * w).astype(np.float64), w.astype(np.float64)
+    for _ in range(passes):
+        for ax in (0, 1):
+            for arr_i, arr in enumerate((num, den)):
+                c = np.cumsum(np.pad(arr, [(radius + 1, radius) if a == ax else (0, 0) for a in (0, 1)]), axis=ax)
+                n = arr.shape[ax]
+                hi = np.take(c, np.arange(2 * radius + 1, 2 * radius + 1 + n), axis=ax)
+                lo = np.take(c, np.arange(0, n), axis=ax)
+                if arr_i == 0:
+                    num = hi - lo
+                else:
+                    den = hi - lo
+    return np.where(den > 1e-9, num / np.maximum(den, 1e-9), 0.0).astype(np.float32)
 
 
 def mark_seen_triangles(tris: list[dict], views: list[dict], views_dir: Path) -> np.ndarray:
@@ -418,6 +436,9 @@ def main():
     ap.add_argument("--atlas", type=int, default=2048)
     ap.add_argument("--bison-gate", action="store_true", help="Run on-the-fly baseten/bison-1 admission gate if views.json lacks bisonAdmission")
     ap.add_argument("--no-field-fusion", action="store_true", help="Disable WorldTrace Field+Landmark fusion (pure MRF Landmark ablation)")
+    ap.add_argument("--no-mapanything", action="store_true", help="ignore MapAnything maps even when present (exact v2 bake)")
+    ap.add_argument("--ma-conf-floor", type=float, default=0.03, help="v3: weight multiplier kept for unconfirmed pixels so texels only they see still get paint")
+    ap.add_argument("--micro-grain-mm", type=float, default=0.8, help="v3: peak luminance micro-grain folded into the metric height")
     ap.add_argument("--bake-glass", action="store_true", help="Bake glass slot triangles into the opaque UV atlas with glossy PBR sheen")
     args = ap.parse_args()
 
@@ -466,6 +487,13 @@ def main():
     mrf_rgb = np.zeros((V_cnt, args.atlas // step, args.atlas // step, 3), dtype=np.float32)
 
     per_view_samples = []  # store (idx_v, cols, weight) for full-res MRF winner + Field fusion!
+    # v3 accumulators (stay empty/zero when no MapAnything maps exist)
+    ma_used_views = 0
+    ma_noise_mm = None
+    ma_h_num = np.zeros((args.atlas, args.atlas), dtype=np.float64)
+    ma_h_den = np.zeros((args.atlas, args.atlas), dtype=np.float64)
+    ov_shape = (args.atlas // step, args.atlas // step)
+    ov = {k: [np.zeros(ov_shape, np.float64), np.zeros(ov_shape + (3,), np.float64), np.zeros(ov_shape + (3,), np.float64), np.zeros(ov_shape, np.int16)] for k in ("raw", "gated")}
     view_ious = []
     view_admitted = []
     admitted_ids = []
@@ -604,6 +632,32 @@ def main():
         cols = cols[not_sky]
         weight = (view_conf * (cos_a[not_sky] ** 3.0) / np.maximum(dist[not_sky], 1.0)).astype(np.float32)
 
+        # v3: gate the projection weight by multi-view confidence (kills occlusion-boundary bleed), and
+        # carry the per-pixel metric displacement into UV space with those same weights.
+        weight_raw = weight
+        ma = None if args.no_mapanything else mm.load_view_maps(views_dir, v)
+        if ma is not None:
+            ma_used_views += 1
+            ma_noise_mm = ma.get("noise_floor_mm")
+            gxv = np.clip((u_img[idx_v] * (G - 1)).astype(np.int32), 0, G - 1)
+            gyv = np.clip((v_img[idx_v] * (G - 1)).astype(np.int32), 0, G - 1)
+            ma_conf = ma["conf"][gyv, gxv]
+            weight = (weight * np.maximum(ma_conf, args.ma_conf_floor)).astype(np.float32)
+            dlt = ma["delta"][gyv, gxv]
+            relief = (np.abs(dlt) * 1000.0 <= mm.POM_MAX_MM) & (ma_conf > 0)     # structural offsets are CAD, not relief
+            np.add.at(ma_h_num, (ys[idx_v][relief], xs[idx_v][relief]), (weight[relief] * dlt[relief]).astype(np.float64))
+            np.add.at(ma_h_den, (ys[idx_v][relief], xs[idx_v][relief]), weight[relief].astype(np.float64))
+            osy = np.clip(ys[idx_v] // step, 0, ov_shape[0] - 1)
+            osx = np.clip(xs[idx_v] // step, 0, ov_shape[1] - 1)
+            for key, w_k in (("raw", weight_raw), ("gated", weight)):
+                acc = ov[key]
+                np.add.at(acc[0], (osy, osx), w_k)
+                np.add.at(acc[1], (osy, osx), w_k[:, None] * cols)
+                np.add.at(acc[2], (osy, osx), w_k[:, None] * cols * cols)
+                seen_here = np.zeros(ov_shape, bool)
+                seen_here[osy, osx] = True
+                acc[3] += seen_here
+
         per_view_samples.append((idx_v, cols, weight))
         # Accumulate into 512x512 MRF proxy grid
         sy = np.clip(ys[idx_v] // step, 0, mrf_w.shape[1] - 1)
@@ -732,7 +786,64 @@ def main():
     sdf_norm = np.clip(sdf_relief / 0.015, -1.0, 1.0) * 0.45
     height_f = np.clip(0.5 + (lum - 0.5) * 0.42 + sdf_norm, 0.0, 1.0)
     height_padded = dilate_atlas((height_f * 255.0).astype(np.uint8), cov_map > 0, iters=6)
-    Image.fromarray(height_padded).save(out_dir / "height.png")
+    metric_pom = None
+    if ma_used_views:
+        # v3 Metric POM: (low/mid-frequency multi-view metric relief) + (exact 0x8007 SDF relief)
+        # + (sub-millimetre luminance grain), all in metres. Mesh vertices are never displaced.
+        cov = cov_map > 0
+        has = (ma_h_den > 0) & cov
+        raw_m = np.where(has, ma_h_num / np.maximum(ma_h_den, 1e-12), 0.0).astype(np.float32)
+        r_px = max(1, int(round(0.03 * px_per_m)))          # ~3 cm low-pass: drops ViT patch noise, blends view seams
+        ma_low_m = masked_box_blur(raw_m, has.astype(np.float32), r_px)
+        ma_low_m = np.where(cov, np.clip(ma_low_m, -mm.POM_MAX_MM / 1000.0, mm.POM_MAX_MM / 1000.0), 0.0)
+        relief_ok = mm.relief_usable(ma_noise_mm)
+        if not relief_ok:
+            # The run's own held-out noise floor is as large as the relief we would bake: baking it would
+            # emboss depth noise into the surface. Keep the metric height (SDF + grain), drop this term.
+            ma_low_m = np.zeros_like(ma_low_m)
+        grain_m = (lum - masked_box_blur(lum, cov.astype(np.float32), max(2, r_px))) * (2.0 * args.micro_grain_mm / 1000.0)
+        grain_m = np.clip(grain_m, -args.micro_grain_mm / 1000.0, args.micro_grain_mm / 1000.0)
+        height_m = np.where(cov, ma_low_m + sdf_relief + grain_m, 0.0).astype(np.float32)
+        h_lo, h_hi = float(height_m[cov].min()), float(height_m[cov].max())
+        h_span = max(1e-6, h_hi - h_lo)
+        height_n = np.where(cov, (height_m - h_lo) / h_span, 0.0)
+        height_padded = dilate_atlas((height_n * 255.0).astype(np.uint8), cov, iters=6)
+        h16 = dilate_atlas((height_n * 65535.0).astype(np.float32), cov, iters=6)
+        Image.fromarray(np.clip(h16 + 0.5, 0, 65535).astype(np.uint16)).save(out_dir / "height.png")     # 16-bit, linear, metres via manifest
+        np.save(out_dir / "height_metric_m.npy", height_m)
+        hm = dilate_atlas(height_m, cov, iters=6).astype(np.float32)
+        gxm, gym = np.zeros_like(hm), np.zeros_like(hm)
+        gxm[:, 1:-1] = (hm[:, 2:] - hm[:, :-2]) * 0.5 * px_per_m       # true slope: metres of height per metre of surface
+        gym[1:-1, :] = (hm[2:, :] - hm[:-2, :]) * 0.5 * px_per_m
+        n_metric = np.stack([-gxm, -gym, np.ones_like(hm)], axis=-1)
+        n_metric /= np.maximum(np.linalg.norm(n_metric, axis=-1, keepdims=True), 1e-6)
+        lbl_edge_x = (assigned_lbl[:, 1:] != assigned_lbl[:, :-1]) & painted_mask[:, 1:] & painted_mask[:, :-1]
+        same_x = (assigned_lbl[:, 1:] == assigned_lbl[:, :-1]) & painted_mask[:, 1:] & painted_mask[:, :-1]
+        step_x = np.abs(height_m[:, 1:] - height_m[:, :-1]) * 1000.0
+        metric_pom = {
+            "heightFile": "height.png", "heightEncoding": "uint16 linear", "heightScaleM": round(h_span, 6), "heightBiasM": round(h_lo, 6),
+            "heightMetricNpy": "height_metric_m.npy", "pomMaxMm": mm.POM_MAX_MM, "microGrainMm": args.micro_grain_mm, "lowPassRadiusPx": r_px,
+            "viewsWithMetricDepth": ma_used_views, "confFloor": args.ma_conf_floor,
+            "metricNoiseFloorMm": ma_noise_mm, "multiViewReliefBaked": bool(relief_ok),
+            "multiViewReliefNote": None if relief_ok else f"skipped: depth noise floor {ma_noise_mm} mm exceeds the usable limit of {mm.POM_MAX_MM / 4.0} mm for <= {mm.POM_MAX_MM} mm relief",
+            "reliefCoveragePct": round(100.0 * float(has.sum()) / max(1, int(cov.sum())), 2),
+            "reliefRmsMm": round(float(np.sqrt(np.mean(ma_low_m[cov] ** 2))) * 1000.0, 3),
+            "seamHeightStepMm": round(float(step_x[lbl_edge_x].mean()), 4) if lbl_edge_x.any() else None,
+            "interiorHeightStepMm": round(float(step_x[same_x].mean()), 4) if same_x.any() else None,
+            "verticesDisplaced": False,
+        }
+        for key in ("raw", "gated"):
+            w_s, c_s, c2_s, n_s = ov[key]
+            multi = (n_s >= 2) & (w_s > 0)
+            if multi.any():
+                mean = c_s[multi] / w_s[multi][:, None]
+                var = np.maximum(c2_s[multi] / w_s[multi][:, None] - mean * mean, 0.0)
+                rms = float(np.sqrt(var.mean()))
+                metric_pom[f"overlapRms_{key}"] = round(rms, 5)
+                metric_pom[f"overlapPsnrDb_{key}"] = round(20.0 * math.log10(1.0 / max(rms, 1e-6)), 2)
+                metric_pom["overlapTexels"] = int(multi.sum())
+    else:
+        Image.fromarray(height_padded).save(out_dir / "height.png")
 
     hf = height_padded.astype(np.float32) / 255.0
     gx, gy = np.zeros_like(hf), np.zeros_like(hf)
@@ -740,6 +851,8 @@ def main():
     gy[1:-1, :] = (hf[2:, :] - hf[:-2, :]) * 3.0
     n_vec = np.stack([-gx, -gy, np.ones_like(hf)], axis=-1)
     n_vec /= np.maximum(np.linalg.norm(n_vec, axis=-1, keepdims=True), 1e-6)
+    if metric_pom is not None:
+        n_vec = n_metric     # v3: normals from the metric height field at its true physical slope
     Image.fromarray(np.clip((n_vec * 0.5 + 0.5) * 255.0, 0, 255).astype(np.uint8)).save(out_dir / "normal.png")
 
     # Geometric hemisphere/cavity AO (sky openness from world normal + height-based plinth/eave darkening + SDF recesses)
@@ -786,6 +899,7 @@ def main():
         "delightDirectionalStd": delight_std,
         "details0x8007Fused": len(details_list),
         "slots": slot_names,
+        **({"depthBackend": "mapanything", "metricPom": metric_pom} if metric_pom is not None else {}),
     }
     (out_dir / "bake.manifest.json").write_text(json.dumps(receipt, indent=2))
     print(json.dumps(receipt))
