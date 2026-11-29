@@ -1,6 +1,17 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
+import {
+  applyInteriorMaterials,
+  getInteriorLocalCamera,
+  setupSingleInteriorLocalLighting,
+} from './city17_interiors';
+
+const SCENE_PARAM = new URLSearchParams(window.location.search).get('scene') || '';
+const BASE_PREFIX = SCENE_PARAM ? `/coevolution-${SCENE_PARAM}` : '/coevolution';
+const INTERIOR_MATCH = SCENE_PARAM.match(/^city17-(concourse|substation|hotel)-interior$/);
+const INTERIOR_ID = (INTERIOR_MATCH?.[1] as 'concourse' | 'substation' | 'hotel' | undefined) ?? null;
 
 interface Proposal {
   id: string;
@@ -171,6 +182,8 @@ class ViewerPane {
   comGroup = new THREE.Group();
   loader = new GLTFLoader();
   loadedKey = '';
+  hasAutoFramed = false;
+  lastBounds = new THREE.Box3();
   rawMaterials = new Map<THREE.Mesh, THREE.Material | THREE.Material[]>();
   clayMat = new THREE.MeshStandardMaterial({ color: '#c4c0b8', roughness: 0.88, metalness: 0.04 });
   wireMat = new THREE.MeshStandardMaterial({ color: '#38bdf8', wireframe: true, roughness: 0.4 });
@@ -184,33 +197,39 @@ class ViewerPane {
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.08;
+    this.renderer.toneMappingExposure = 1.15;
     this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
     container.appendChild(this.renderer.domElement);
 
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color('#141821');
-    this.scene.fog = new THREE.Fog('#141821', 26, 75);
+    this.scene.background = new THREE.Color('#181d28');
+    this.scene.fog = new THREE.Fog('#181d28', 65, 220);
 
-    this.camera = new THREE.PerspectiveCamera(42, 1, 0.1, 120);
-    this.camera.position.set(5.8, 3.4, 8.8);
+    // Studio IBL so metallic Combine iron & glass reflect crisp highlights instead of rendering dark
+    const pmrem = new THREE.PMREMGenerator(this.renderer);
+    this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    pmrem.dispose();
+
+    this.camera = new THREE.PerspectiveCamera(42, 1, 0.1, 300);
+    this.camera.position.set(16, 11, 20);
 
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
-    this.controls.target.set(0, 2.2, 0.2);
+    this.controls.target.set(0, 4.5, 0);
     this.controls.enableDamping = true;
     this.controls.dampingFactor = 0.08;
+    this.controls.maxDistance = 140;
     this.controls.update();
 
-    const hemi = new THREE.HemisphereLight('#e8f1fb', '#363b45', 1.15);
+    const hemi = new THREE.HemisphereLight('#eef5ff', '#3a4150', INTERIOR_ID ? 0.52 : 1.35);
     this.scene.add(hemi);
 
-    this.sun = new THREE.DirectionalLight('#fff5e4', 1.9);
+    this.sun = new THREE.DirectionalLight('#fff5e4', INTERIOR_ID ? 0.45 : 2.0);
     this.sun.castShadow = true;
     this.sun.shadow.mapSize.set(2048, 2048);
     this.sun.shadow.camera.near = 1;
-    this.sun.shadow.camera.far = 45;
-    const d = 8.5;
+    this.sun.shadow.camera.far = 90;
+    const d = 18;
     this.sun.shadow.camera.left = -d;
     this.sun.shadow.camera.right = d;
     this.sun.shadow.camera.top = d;
@@ -218,17 +237,23 @@ class ViewerPane {
     this.sun.shadow.bias = -0.0005;
     this.scene.add(this.sun);
 
-    const rim = new THREE.DirectionalLight('#93c5fd', 0.45);
-    rim.position.set(-10, 7, -10);
+    const rim = new THREE.DirectionalLight('#93c5fd', INTERIOR_ID ? 0.25 : 0.65);
+    rim.position.set(-18, 14, -18);
     this.scene.add(rim);
 
+    if (INTERIOR_ID) {
+      setupSingleInteriorLocalLighting(this.scene, INTERIOR_ID);
+      this.scene.fog = new THREE.FogExp2('#384452', 0.004);
+      this.renderer.toneMappingExposure = 1.02;
+    }
+
     // Subtle ground grid + plinth pad
-    const grid = new THREE.GridHelper(28, 28, '#2b3240', '#1d222c');
+    const grid = new THREE.GridHelper(48, 48, '#2f3747', '#202632');
     grid.position.y = -0.004;
     this.scene.add(grid);
     const ground = new THREE.Mesh(
-      new THREE.CircleGeometry(14, 64).rotateX(-Math.PI / 2),
-      new THREE.MeshStandardMaterial({ color: '#1a1f29', roughness: 0.96, metalness: 0.02 }),
+      new THREE.CircleGeometry(24, 64).rotateX(-Math.PI / 2),
+      new THREE.MeshStandardMaterial({ color: '#1c222e', roughness: 0.94, metalness: 0.02 }),
     );
     ground.position.y = -0.008;
     ground.receiveShadow = true;
@@ -249,8 +274,53 @@ class ViewerPane {
   setSun(azDeg: number, elDeg: number) {
     const az = THREE.MathUtils.degToRad(azDeg);
     const el = THREE.MathUtils.degToRad(elDeg);
-    const r = 18;
+    const r = 34;
     this.sun.position.set(r * Math.cos(el) * Math.sin(az), r * Math.sin(el), r * Math.cos(el) * Math.cos(az));
+  }
+
+  fitCamera(force = false) {
+    if (this.hasAutoFramed && !force) return;
+    const box = new THREE.Box3().setFromObject(this.modelGroup);
+    if (box.isEmpty()) return;
+    this.lastBounds.copy(box);
+    if (INTERIOR_ID) {
+      const cam = getInteriorLocalCamera(INTERIOR_ID);
+      this.camera.fov = cam.fov;
+      this.camera.near = 0.08;
+      this.camera.far = 160;
+      this.camera.position.set(...cam.pos);
+      this.controls.target.set(...cam.target);
+      this.camera.updateProjectionMatrix();
+      this.controls.update();
+      this.hasAutoFramed = true;
+      return;
+    }
+    const size = box.getSize(new THREE.Vector3());
+    const center = box.getCenter(new THREE.Vector3());
+    const radius = Math.max(2.0, size.length() * 0.5);
+    const fovRad = THREE.MathUtils.degToRad(this.camera.fov);
+    const dist = (radius / Math.sin(fovRad * 0.5)) * 1.12;
+    // Front 3/4 South-East hero angle (+X, +Y, +Z in Y-up glTF)
+    const dir = new THREE.Vector3(0.56, 0.34, 0.76).normalize();
+    this.controls.target.set(center.x, center.y * 0.92, center.z);
+    this.camera.position.copy(this.controls.target).addScaledVector(dir, dist);
+    this.camera.near = Math.max(0.05, dist * 0.005);
+    this.camera.far = Math.max(200, dist * 12);
+    this.camera.updateProjectionMatrix();
+    this.controls.update();
+
+    const sd = Math.max(10, radius * 1.45);
+    this.sun.shadow.camera.left = -sd;
+    this.sun.shadow.camera.right = sd;
+    this.sun.shadow.camera.top = sd;
+    this.sun.shadow.camera.bottom = -sd;
+    this.sun.shadow.camera.updateProjectionMatrix();
+
+    if (this.scene.fog instanceof THREE.Fog) {
+      this.scene.fog.near = Math.max(40, dist * 2.4);
+      this.scene.fog.far = Math.max(160, dist * 7.5);
+    }
+    this.hasAutoFramed = true;
   }
 
   resize() {
@@ -280,9 +350,14 @@ class ViewerPane {
     });
     this.modelGroup.add(gltf.scene);
     this.applyRenderMode(renderMode);
+    this.fitCamera(false);
   }
 
   applyRenderMode(mode: string) {
+    if (INTERIOR_ID && mode !== 'wire') {
+      applyInteriorMaterials(this.modelGroup, mode === 'clay', this.clayMat);
+      return;
+    }
     this.modelGroup.traverse((obj) => {
       if (!(obj as THREE.Mesh).isMesh) return;
       const m = obj as THREE.Mesh;
@@ -480,7 +555,12 @@ let showProposals = true;
 let showDetails = true;
 let showCom = true;
 let compareMode = false;
-let activeSideTab = 'proposals';
+let activeSideTab = INTERIOR_ID ? 'physics' : 'proposals';
+if (INTERIOR_ID) {
+  document.querySelectorAll('#side-tabs .side-tab').forEach((b) => {
+    b.classList.toggle('active', (b as HTMLElement).dataset.tab === activeSideTab);
+  });
+}
 let lastStateHash = '';
 let diffCache = new Map<string, string>();
 
@@ -534,6 +614,12 @@ btnCmp.addEventListener('click', () => {
     paneB.resize();
   }, 10);
   syncViewports();
+});
+
+const btnFit = document.getElementById('btn-fit');
+btnFit?.addEventListener('click', () => {
+  paneA.fitCamera(true);
+  paneB.fitCamera(true);
 });
 
 const sunAz = document.getElementById('sun-az') as HTMLInputElement;
@@ -613,6 +699,18 @@ function renderKpis(g: GenState | undefined) {
   `;
 }
 
+let lastGenOptionsKey = '';
+let genPickerBound = false;
+
+function selectGeneration(genIdx: number) {
+  if (!state || genIdx < 0 || genIdx >= state.generations.length) return;
+  selectedGen = genIdx;
+  userPickedGen = true;
+  renderTopbar();
+  syncViewports();
+  renderSidebar();
+}
+
 function renderTopbar() {
   if (!state) return;
   const pulse = document.getElementById('pulse')!;
@@ -622,24 +720,43 @@ function renderTopbar() {
   document.getElementById('cost-chip')!.textContent = `$${tot.toFixed(3)} (fal $${state.costUsd.fal.toFixed(3)} · or $${state.costUsd.openrouter.toFixed(3)})`;
   document.getElementById('model-info')!.textContent = `${state.sculptModel.replace('openrouter · ', '')}`;
 
-  const tabsEl = document.getElementById('gen-tabs')!;
-  tabsEl.innerHTML = state.generations
-    .map(
-      (g) => `
-      <button class="gen-tab ${g.gen === selectedGen ? 'active' : ''}" data-gen="${g.gen}">
-        <span class="dot ${g.status}"></span>Gen ${g.gen}
-      </button>`,
-    )
-    .join('');
-  tabsEl.querySelectorAll('.gen-tab').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      selectedGen = Number((btn as HTMLElement).dataset.gen);
-      userPickedGen = true;
-      renderTopbar();
-      syncViewports();
-      renderSidebar();
-    });
-  });
+  const selectEl = document.getElementById('gen-select') as HTMLSelectElement | null;
+  const prevBtn = document.getElementById('gen-prev') as HTMLButtonElement | null;
+  const nextBtn = document.getElementById('gen-next') as HTMLButtonElement | null;
+  const dotEl = document.getElementById('gen-status-dot');
+
+  if (selectEl) {
+    if (!genPickerBound) {
+      genPickerBound = true;
+      selectEl.addEventListener('change', () => {
+        selectGeneration(Number(selectEl.value));
+      });
+      prevBtn?.addEventListener('click', () => selectGeneration(selectedGen - 1));
+      nextBtn?.addEventListener('click', () => selectGeneration(selectedGen + 1));
+    }
+
+    const optKey = state.generations
+      .map((g) => `${g.gen}:${g.status}:${g.label}:${g.geometry?.triangles ?? ''}`)
+      .join('|');
+    if (optKey !== lastGenOptionsKey) {
+      lastGenOptionsKey = optKey;
+      selectEl.innerHTML = state.generations
+        .map((g) => {
+          const icon = g.status === 'complete' ? '●' : g.status === 'running' ? '◐' : '○';
+          const tris = g.geometry?.triangles ? ` (${(g.geometry.triangles / 1000).toFixed(1)}k)` : '';
+          const shortLabel = g.label?.replace(/^Gen\s+\d+\s*·\s*/i, '') || '';
+          const text = `${icon} Gen ${g.gen}${shortLabel ? ` · ${shortLabel}` : ''}${tris}`;
+          return `<option value="${g.gen}">${esc(text)}</option>`;
+        })
+        .join('');
+    }
+    selectEl.value = String(selectedGen);
+
+    const cur = state.generations[selectedGen];
+    if (dotEl) dotEl.className = `gen-status-dot ${cur?.status ?? ''}`;
+    if (prevBtn) prevBtn.disabled = selectedGen <= 0;
+    if (nextBtn) nextBtn.disabled = selectedGen >= state.generations.length - 1;
+  }
 }
 
 function esc(s: string) {
@@ -903,9 +1020,6 @@ async function renderSidebar() {
   }
 }
 
-const SCENE_PARAM = new URLSearchParams(window.location.search).get('scene') || '';
-const BASE_PREFIX = SCENE_PARAM ? `/coevolution-${SCENE_PARAM}` : '/coevolution';
-
 async function pollState() {
   try {
     const res = await fetch(`${BASE_PREFIX}/state.json?t=${Date.now()}`);
@@ -920,7 +1034,9 @@ async function pollState() {
     renderTopbar();
     await syncViewports();
     renderSidebar();
-  } catch {}
+  } catch (err) {
+    console.error('[observatory] pollState error:', err);
+  }
 }
 
 window.addEventListener('resize', () => {
