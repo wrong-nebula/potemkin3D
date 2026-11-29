@@ -340,33 +340,28 @@ def run_mujoco_audit(doc_path: Path, fast: bool = False, xray_out: Path | None =
     return res
 
 
-def run_drex_gate(api_key: str, contact_sheet: Path, brief_short: str) -> dict | None:
-    """Upgrade #5: Sub-2s $0.00022 visual quality & defect check via OpenRouter `nace-ai/drex-max`."""
+def run_bison_gate(
+    api_key: str,
+    contact_sheet: Path,
+    brief_short: str,
+    landmark_path: Path | None = None,
+) -> dict | None:
+    """Calibrated `baseten/bison-1` visual quality & defect check via OpenRouter `/api/alpha/decisions`."""
     try:
-        img_url = img_to_data_url(contact_sheet, 768)
-        payload = {
-            "model": "nace-ai/drex-max",
-            "input": {
-                "prompt": f"Inspect this 2x2 CAD render contact sheet of {brief_short}. Check architectural proportion, sculptural richness, and structural soundness.",
-                "image_url": img_url,
-            },
-            "choices": [
-                "excellent_craft_no_defects",
-                "minor_detail_or_proportion_gap",
-                "floating_or_clipped_or_boxy",
-            ],
-        }
-        req = urllib.request.Request(
-            "https://openrouter.ai/api/alpha/decisions",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-            method="POST",
+        from bison_gate import evaluate_sculptor_sheet
+
+        return evaluate_sculptor_sheet(
+            contact_sheet,
+            brief_short,
+            landmark_path=landmark_path,
+            api_key=api_key,
         )
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            d = json.loads(resp.read().decode("utf-8"))
-            return {"verdict": d.get("choice") or d.get("decision") or str(d)[:120], "raw": d}
     except Exception:
         return None
+
+
+# Backwards-compatible alias
+run_drex_gate = run_bison_gate
 
 
 def make_target_comparison_strip(target_v0: Path, doc_path: Path, out_path: Path) -> Path | None:
@@ -659,9 +654,22 @@ def main():
                             if cmp_p is not None and cmp_p.exists():
                                 pending_images.append((f"Turn {turn} Target-vs-Candidate alignment check", cmp_p))
                         if valid:
-                            drex = run_drex_gate(api_key, sheet_p, "architectural kit module")
-                            if drex:
-                                metrics["drexVerdict"] = drex["verdict"]
+                            lm_grid = pub_dir.parent / "landmark_grid.png"
+                            bison = run_bison_gate(
+                                api_key,
+                                sheet_p,
+                                "architectural kit module",
+                                landmark_path=lm_grid if lm_grid.exists() else None,
+                            )
+                            if bison:
+                                metrics["bisonGate"] = bison
+                                metrics["bisonVerdict"] = bison["verdict"]
+                                metrics["drexVerdict"] = bison["verdict"]
+                                metrics["bisonQualityScore"] = bison["qualityScore"]
+                                metrics["bisonFloatingOrClipped"] = bison["floatingOrClipped"]
+                                metrics["bisonBoxyOrSparse"] = bison["boxyOrSparse"]
+                                metrics["bisonLandmarkDrift"] = bison["landmarkDrift"]
+                                total_cost += float(bison.get("costUsd", 0.0))
 
                     if valid:
                         last_valid_code = build_py.read_text()
@@ -692,6 +700,16 @@ def main():
                             f"  topClips={json.dumps(last_physics.get('topIntersections', [])[:5])}"
                         )
 
+                    bison_line = ""
+                    if metrics.get("bisonGate"):
+                        bg = metrics["bisonGate"]
+                        bison_line = (
+                            f"\n  BISON-1 VISUAL GATE ({bg.get('model')}): verdict={bg.get('verdict')} "
+                            f"quality={bg.get('qualityScore')}/5.0 floating={bg.get('floatingOrClipped')} "
+                            f"boxy={bg.get('boxyOrSparse')} fakeOpenings={bg.get('fakePaintedOpenings')} "
+                            f"landmarkDrift={bg.get('landmarkDrift')}"
+                        )
+
                     out_txt = (
                         f"PREVIEW RECEIPT (valid={valid}):\n"
                         f"  triangles={tris}, 0x8007_details={dets}, sdsCages={metrics['sdsCages']}, quadRatio={metrics['quadRatio']}\n"
@@ -700,6 +718,7 @@ def main():
                         f"  sweep={metrics['sweepPassed']}\n"
                         + ("\n".join(err_bits) if err_bits else "ALL CERTAINTY GATES PASSED!")
                         + mj_line
+                        + bison_line
                     )
                     turn_log["tools"].append({
                         "name": fn,

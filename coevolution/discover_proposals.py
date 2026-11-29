@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import sys
 from collections import deque
 from pathlib import Path
 import numpy as np
@@ -127,6 +128,11 @@ def main():
     ap.add_argument("--views-dir", required=True)
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--max-proposals", type=int, default=8)
+    ap.add_argument(
+        "--bison-triage",
+        action="store_true",
+        help="Run calibrated baseten/bison-1 proposal triage to separate real architectural features from flat texture/lighting artifacts",
+    )
     args = ap.parse_args()
 
     views_dir = Path(args.views_dir)
@@ -568,6 +574,40 @@ def main():
                 "point_count": int(len(c_idx)),
             })
 
+    # Optional calibrated `baseten/bison-1` proposal triage (maxConcurrency <= 3)
+    # Separates real missing architectural elements from flat paint mottling / cast-shadow lighting artifacts.
+    rejected_proposals = []
+    bison_triage_cost = 0.0
+    if args.bison_triage and proposals:
+        try:
+            from concurrent.futures import ThreadPoolExecutor
+            from bison_gate import triage_proposal_crop
+
+            def _triage_one(prop):
+                return prop["id"], triage_proposal_crop(out_dir / prop["crop"], prop)
+
+            triage_map = {}
+            with ThreadPoolExecutor(max_workers=3) as ex:
+                for pid, res in ex.map(_triage_one, proposals):
+                    triage_map[pid] = res
+                    bison_triage_cost += float(res.get("costUsd", 0.0))
+
+            kept = []
+            for p in proposals:
+                tr = triage_map.get(p["id"])
+                if tr:
+                    p["bisonTriage"] = tr
+                    if tr.get("ok") and tr.get("decision") == "reject_artifact":
+                        rejected_proposals.append(p)
+                        continue
+                    if tr.get("ok") and tr.get("decision") == "demote_tier1" and p["tier"] == "TIER_2_STRUCTURAL_ORNAMENT":
+                        p["tier"] = "TIER_1_SHALLOW_RELIEF"
+                        p["routing"] = "ADD_0x8007_SURFACE_RELIEF"
+                kept.append(p)
+            proposals = kept
+        except Exception as e:
+            print(f"[discover_proposals bison-triage warn] {e}", file=sys.stderr)
+
     # Build a 2x3 Annotated Proposal Contact Sheet (showing FLUX 3 Klein views with numbered 3D proposal boxes!)
     tile = 440
     sheet = Image.new("RGB", (tile * 3 + 24, tile * 2 + 64), (15, 16, 20))
@@ -627,8 +667,12 @@ def main():
         "overhangPct": round(avg_ov, 2),
         "tier1Count": sum(1 for p in proposals if p["tier"] == "TIER_1_SHALLOW_RELIEF"),
         "tier2Count": sum(1 for p in proposals if p["tier"] == "TIER_2_STRUCTURAL_ORNAMENT"),
+        "bisonTriageEnabled": bool(args.bison_triage),
+        "bisonRejectedCount": len(rejected_proposals),
+        "bisonTriageCostUsd": round(bison_triage_cost, 6),
         "views": view_metrics,
         "proposals": proposals,
+        "rejectedProposals": rejected_proposals,
         "sheets": {
             "proposals": "proposals_sheet.png",
             "residual": "residual_sheet.png",
@@ -642,6 +686,8 @@ def main():
         "proposals": len(proposals),
         "tier1": summary["tier1Count"],
         "tier2": summary["tier2Count"],
+        "bisonRejected": len(rejected_proposals),
+        "bisonTriageCostUsd": round(bison_triage_cost, 6),
     }))
 
 

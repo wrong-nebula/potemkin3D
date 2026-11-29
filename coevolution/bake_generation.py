@@ -469,9 +469,9 @@ def write_projected_glb(opaque_tris, glass_tris, out_glb: Path):
             {
                 "name": "glass",
                 "pbrMetallicRoughness": {
-                    "baseColorFactor": [0.18, 0.24, 0.29, 0.42],
-                    "metallicFactor": 0.08,
-                    "roughnessFactor": 0.08,
+                    "baseColorFactor": [0.035, 0.055, 0.075, 0.90],
+                    "metallicFactor": 0.22,
+                    "roughnessFactor": 0.14,
                 },
                 "alphaMode": "BLEND",
                 "doubleSided": True,
