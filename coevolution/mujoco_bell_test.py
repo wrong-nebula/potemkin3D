@@ -96,7 +96,13 @@ def run_bell_swing_test(doc_path: Path) -> dict | None:
         if ma.HAS_COACD:
             import coacd
             coacd.set_log_level("error")
+            import time as _time
+            _t0 = _time.time()
             for pt in concave_rotor + concave_static:
+                # CoACD time grows steeply with mesh size: a large boolean-cut "arch" wall near the bell took
+                # 45+ min (2026-11-29). Big or late parts keep their default convex hull instead.
+                if len(pt["tris"]) > 6000 or _time.time() - _t0 > 120:
+                    continue
                 try:
                     cm = coacd.Mesh(pt["verts"], pt["tris"])
                     parts_h = coacd.run_coacd(cm, threshold=0.015, max_convex_hull=18, seed=42)

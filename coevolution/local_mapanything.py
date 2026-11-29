@@ -933,7 +933,7 @@ def main():
     ap.add_argument("--mps-min-free-gb", type=float, default=10.0, help="--device auto picks MPS only with at least this much reclaimable RAM (fp32 on MPS peaks near 10 GB)")
     ap.add_argument("--no-cpu-fallback", action="store_true", help="fail instead of re-running on CPU when the requested device errors (for device tests)")
     ap.add_argument("--fp32-weights", action="store_true", help="MPS: keep float32 weights (4.9 GB) and use fp16 only for activations")
-    ap.add_argument("--min-free-disk-gb", type=float, default=3.0)
+    ap.add_argument("--min-free-disk-gb", type=float, default=float(os.environ.get("COEVO_MIN_FREE_DISK_GB", 3.0)))
     args = ap.parse_args()
     if args.mode == "views":
         run_views_mode(args)

@@ -39,7 +39,8 @@ const DEPTH_BACKEND = (() => {
 const DEPTH_ARGS = DEPTH_BACKEND ? ['--depth-backend', DEPTH_BACKEND] : [];
 const IS_V3 = DEPTH_BACKEND === 'mapanything';
 // v3 runs write their own build scripts, meshes and agent workspaces (v3_gen*), never over the tracked v2_gen* files.
-const RUN_TAG = IS_V3 ? 'v3' : 'v2';
+const RUN_TAG = IS_V3 ? process.env.COEVO_RUN_TAG || 'v3' : 'v2';   // COEVO_RUN_TAG keeps parallel v3 runs' build files apart
+const PAINT_MODEL = process.env.COEVO_PAINT_MODEL || 'black-forest-labs/flux-3-image-klein';
 // Optional per-generation sculptor spend cap (COEVO_SCULPT_MAX_USD); unset => unchanged v2 behaviour.
 const SCULPT_CAP_ARGS = process.env.COEVO_SCULPT_MAX_USD ? ['--max-cost-usd', String(process.env.COEVO_SCULPT_MAX_USD)] : [];
 const MAPANYTHING_PYTHON = process.env.MAPANYTHING_PYTHON || path.join(ROOT, '.venv-mapanything/bin/python');
@@ -193,8 +194,8 @@ async function main() {
     subject: 'Grisons Alpine Chapel · 2×2 MV-Grid + MPS Depth-Anything-V2 + Visual Hull + MRF/Poisson + MuJoCo Bell Hinge',
     status: 'running',
     activeGen: 0,
-    activeStage: 'Gen 0: Semantic-Crease 2×2 Synchronized Seedream 5.5 Grid + MPS Neural Depth + 3D Visual Hull',
-    paintModel: 'openrouter · Seedream 5.5 (2×2 Shared-Attention MV Grid · $0.043/4 views)',
+    activeStage: `Gen 0: Semantic-Crease 2×2 Synchronized Grid (${PAINT_MODEL}) + Depth + 3D Visual Hull`,
+    paintModel: `openrouter · ${PAINT_MODEL} (2×2 shared-attention multi-view grid)`,
     normalModel: 'apple-silicon-mps · Depth-Anything-V2-Small ($0)',
     sculptModel: 'openrouter · Terra (medium) + Target-Locked Preview + drex-max + MuJoCo 4.0 Bell Swing',
     startedAt: new Date().toISOString(),
@@ -269,7 +270,7 @@ async function main() {
       '--state', STATE_PATH,
       ...DEPTH_ARGS,
     ],
-    'Gen 0 · Upgrades #1/#3/#6: Semantic-Crease 2×2 MV-Grid (Seedream 5.5) + Apple MPS Neural Depth',
+    `Gen 0 · Semantic-Crease 2×2 MV-Grid (${PAINT_MODEL}) + Depth`,
   );
 
   await runCmd(
@@ -414,7 +415,13 @@ async function main() {
           'Keep ALL 12 boolean openings, `physicsScore == 100` (0 clips), AND `spinTest.freeSpin == True` on `chapel-bell`!\n' +
           'Add: (1) Sculpted **forged wrought-iron & SDS glass alpine entrance lantern sconce** beside the front portal, (2) **chamfered Valser stone buttress quoins** anchoring the nave & campanile corners, (3) **sculpted gilded bronze clock dial ring & relief hands** cleanly seated on the south tower face (0 clips!), (4) **timber belfry acoustic sill boards** & enriched `0x8007` Engadin sgraffito + stone plinth tooling. Verify `preview` + `physics_check(xray=True)` green before `finish`!';
 
-    await runCmd(
+    // COEVO_RESUME_SKIP_SCULPT=1: when resuming at this generation and its sculptor already finished
+    // (agent_result.json ok, build script present), reuse that result instead of paying for it again.
+    const reuseSculpt =
+      process.env.COEVO_RESUME_SKIP_SCULPT === '1' && gen === resumeFrom && fs.existsSync(outBuild) &&
+      fs.existsSync(path.join(gWork, 'agent_result.json')) && JSON.parse(fs.readFileSync(path.join(gWork, 'agent_result.json'), 'utf8')).ok;
+    if (reuseSculpt) console.log(`\n▶ Gen ${gen} · reusing the finished sculptor result (${outBuild})`);
+    else await runCmd(
       'python3',
       [
         path.join(COEVO, 'agent_sculptor.py'),
@@ -461,7 +468,7 @@ async function main() {
         '--state', STATE_PATH,
         ...DEPTH_ARGS,
       ],
-      `Gen ${gen} · Upgrades #1/#3/#6: 2×2 Synchronized Seedream 5.5 Grid + Apple MPS Neural Depth`,
+      `Gen ${gen} · 2×2 Synchronized Grid (${PAINT_MODEL}) + Depth`,
     );
 
     await runCmd(
