@@ -6,8 +6,9 @@
  *    Upgrade #3 (`semantic-crease`: authentic material-tinted blockout + crisp crease lines)
  *    plus exact Float32 `geo_pos.bin`, `geo_nrm.bin`, AND Uint8 `geo_slot.bin`!
  * 2. Tiles all 4 views into ONE 2048x2048 2x2 Synchronized Turnaround Sheet (`mv_grid_input.png`)
- *    and sends that SINGLE image to **Seedream 5.5 on OpenRouter** (`bytedance-seed/seedream-5-5`,
- *    2K resolution, ~$0.043 for ALL FOUR 360° VIEWS TOGETHER!) so all 4 elevations share one
+ *    and sends that SINGLE image to one image model on OpenRouter (default FLUX 3 Klein,
+ *    `black-forest-labs/flux-3-image-klein`, 2K, ~$0.014 for all four views; `--paint-model` or
+ *    COEVO_PAINT_MODEL selects another, e.g. `bytedance-seed/seedream-5-5`) so all 4 elevations share one
  *    attention window — identical stone color, roof slab scale, Engadin sgraffito, and zero
  *    single-panel camera rotation!
  * 3. Splits the painted 2x2 grid back into `v0..v3`, measures per-tile Silhouette IoU (auto-retrying
@@ -24,7 +25,11 @@ import { evaluatePaintedViewAdmission } from './bison_gate.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const OPENROUTER_IMG_ENDPOINT = 'https://openrouter.ai/api/v1/images';
-const SEEDREAM_MODEL = 'bytedance-seed/seedream-5-5';
+// Default painter: FLUX 3 Klein. Chosen 2026-11-29 from an 8-model bake-off (docs/COEVOLUTION_V3_BENCHMARK.md §14, §18):
+// registration 0.985 after the baker's snap (same as Gemini 3 Pro) at $0.014 per 2x2 grid; Seedream 5.5 scored 0.940 at $0.043.
+const DEFAULT_PAINT_MODEL = 'black-forest-labs/flux-3-image-klein';
+const PAINT_MODEL_FALLBACK_COST = { 'black-forest-labs/flux-3-image-klein': 0.014, 'bytedance-seed/seedream-5-5': 0.043 };
+let PAINT_MODEL = process.env.COEVO_PAINT_MODEL || DEFAULT_PAINT_MODEL;
 const MPS_PYTHON = '/Users/samuelzeller/conductor/procedural kit/model-bench/.venv-style/bin/python';
 // Co-Evolution v3: dedicated MapAnything environment (coevolution/setup_mapanything_env.sh)
 const MAPANYTHING_PYTHON = process.env.MAPANYTHING_PYTHON || path.join(ROOT, '.venv-mapanything/bin/python');
@@ -380,7 +385,7 @@ function buildLandmarkAnchoredPrompt(basePrompt, hasLandmark) {
   );
 }
 
-async function callSeedreamGrid(gridInputPath, prompt, seed, outPath, landmarkGridPath = null) {
+async function callPaintGrid(gridInputPath, prompt, seed, outPath, landmarkGridPath = null) {
   const apiKey = loadOpenRouterKey();
   const geoRefUrl = encodeGridJpegUrl(gridInputPath, 1536, 94);
   const refs = [{ type: 'image_url', image_url: { url: geoRefUrl } }];
@@ -402,10 +407,10 @@ async function callSeedreamGrid(gridInputPath, prompt, seed, outPath, landmarkGr
           Authorization: `Bearer ${apiKey}`,
           'Content-Type': 'application/json',
           'HTTP-Referer': 'https://potemkin3d.local/coevolution-v2',
-          'X-Title': 'Co-Evolution v2 2x2 Synchronized Multi-View Seedream 5.5',
+          'X-Title': 'Co-Evolution 2x2 Synchronized Multi-View Grid',
         },
         body: JSON.stringify({
-          model: SEEDREAM_MODEL,
+          model: PAINT_MODEL,
           prompt: activePrompt,
           resolution: '2K',
           aspect_ratio: '1:1',
@@ -424,7 +429,7 @@ async function callSeedreamGrid(gridInputPath, prompt, seed, outPath, landmarkGr
           usingLandmarkRef = false;
           continue;
         }
-        throw new Error(`OpenRouter Seedream 5.5 HTTP ${res.status}: ${text.slice(0, 400)}`);
+        throw new Error(`OpenRouter ${PAINT_MODEL} HTTP ${res.status}: ${text.slice(0, 400)}`);
       }
       const json = JSON.parse(text);
       const item = json.data?.[0];
@@ -436,7 +441,7 @@ async function callSeedreamGrid(gridInputPath, prompt, seed, outPath, landmarkGr
       } else {
         throw new Error(`No image in response: ${text.slice(0, 240)}`);
       }
-      return { costUsd: Number(json.usage?.cost ?? 0.043), usedLandmarkRef: usingLandmarkRef };
+      return { costUsd: Number(json.usage?.cost ?? PAINT_MODEL_FALLBACK_COST[PAINT_MODEL] ?? 0.05), usedLandmarkRef: usingLandmarkRef };
     } catch (err) {
       lastErr = err;
       if (attempt < 3) {
@@ -450,6 +455,8 @@ async function callSeedreamGrid(gridInputPath, prompt, seed, outPath, landmarkGr
 
 async function main() {
   const args = parseArgs(process.argv);
+  if (args['paint-model']) PAINT_MODEL = String(args['paint-model']);
+  console.log(`[mv_grid_paint] painter: ${PAINT_MODEL}`);
   const glbPath = path.resolve(args.glb);
   const outDir = path.resolve(args['out-dir']);
   const rigName = args.rig || 'chapel';
@@ -556,10 +563,10 @@ async function main() {
       g.mvGridInput = `${webPrefix}/gen${genIdx}/views/mv_grid_input.png`;
       g.views = views.map((v) => ({ id: v.id, label: v.label, clay: `${webPrefix}/gen${genIdx}/views/${v.clay}` }));
     }
-    st.activeStage = `Gen ${genIdx}: Painting ALL 4 360° views simultaneously via 2×2 Synchronized Seedream 5.5 Grid ($0.043!)`;
+    st.activeStage = `Gen ${genIdx}: Painting all 4 views in one 2×2 grid (${PAINT_MODEL})`;
   });
 
-  // 3. WorldTrace Frozen Landmark Anchoring + 2x2 Synchronized Seedream 5.5 Paint + Bison-1 View Admission Gate!
+  // 3. WorldTrace Frozen Landmark Anchoring + 2x2 Synchronized grid paint + Bison-1 View Admission Gate!
   const assetPubDir = resolveAssetPubDir(outDir);
   const useLandmark = !args['no-landmark'];
   const useBisonGate = !args['no-bison-gate'];
@@ -585,7 +592,7 @@ async function main() {
   for (let tryIdx = 0; tryIdx < maxTries; tryIdx++) {
     const t0 = Date.now();
     const tmpGrid = path.join(outDir, `mv_grid_try${tryIdx}.png`);
-    const r = await callSeedreamGrid(
+    const r = await callPaintGrid(
       gridInPath,
       anchoredPrompt,
       2026 + genIdx * 53 + tryIdx * 17,
@@ -691,7 +698,8 @@ async function main() {
     JSON.stringify({
       gen: genIdx,
       mode,
-      painter: 'seedream-5.5-mv-2x2-grid',
+      painter: `${PAINT_MODEL}-mv-2x2-grid`,
+      paintModel: PAINT_MODEL,
       slotNames,
       meanSilhouetteIou: +bestMeanIou.toFixed(3),
       meanRegistration: bestReg?.meanRegistration ?? null,

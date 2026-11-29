@@ -306,6 +306,24 @@ def call_openrouter(api_key: str, model_id: str, effort: str, messages: list, to
     raise last_err
 
 
+def run_group(cmd: list[str], timeout: float) -> subprocess.CompletedProcess:
+    """subprocess.run that also kills grandchildren on timeout. `uv run` does not pass the kill on to the
+    Python it launched, so a plain timeout left MuJoCo/CoACD simulations running and starving the machine."""
+    import signal
+
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        out, err = proc.communicate()
+        raise subprocess.TimeoutExpired(cmd, timeout, output=out, stderr=err)
+    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+
+
 def run_mujoco_audit(doc_path: Path, fast: bool = False, xray_out: Path | None = None, mjcf_out: Path | None = None) -> dict:
     cmd = [
         "uv", "run", "--with", "mujoco", "--with", "numpy", "--with", "coacd", "--with", "pillow",
@@ -317,7 +335,10 @@ def run_mujoco_audit(doc_path: Path, fast: bool = False, xray_out: Path | None =
         cmd.extend(["--render-collisions", str(xray_out)])
     if mjcf_out is not None:
         cmd.extend(["--export-mjcf", str(mjcf_out)])
-    p = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+    try:
+        p = run_group(cmd, timeout=180)
+    except subprocess.TimeoutExpired:
+        return {"passed": False, "error": "MuJoCo audit timed out after 180 s"}
     out = (p.stdout or "").strip()
     try:
         data = json.loads(out)
@@ -327,10 +348,10 @@ def run_mujoco_audit(doc_path: Path, fast: bool = False, xray_out: Path | None =
     # Upgrade #7: Also run CoACD Articulated Belfry Bell / Mechanism Hinge Swing Test on full physics checks!
     if not fast and BELL_TEST.exists() and not res.get("spinTest"):
         try:
-            bp = subprocess.run(
+            bp = run_group(
                 ["uv", "run", "--with", "mujoco", "--with", "numpy", "--with", "coacd", "--with", "pillow",
                  "python3", str(BELL_TEST), str(doc_path)],
-                capture_output=True, text=True, timeout=90,
+                timeout=90,
             )
             bres = json.loads((bp.stdout or "").strip().splitlines()[-1])
             if bres.get("part"):

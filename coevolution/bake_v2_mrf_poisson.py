@@ -28,6 +28,66 @@ from PIL import Image
 from bake_generation import parse_glb, rasterize_atlas_gbuff, dilate_atlas, eval_0x8007_relief, write_projected_glb
 import mapanything_metrics as mm  # v3; a no-op when the *_mapanything_*.npy maps are absent
 import paint_registration as preg  # paint-to-blockout registration (replaces the silhouette-IoU weighting)
+from scipy import ndimage
+
+
+def edge_guard_map(geo_mask: np.ndarray, geo_depth: np.ndarray, inner_px: float = 1.0, ramp_px: float = 4.0, floor: float = 0.03) -> np.ndarray:
+    """Per-pixel projection trust near geometry discontinuities (silhouette and occlusion edges).
+
+    A pixel within a few G-buffer pixels of an edge may carry backdrop or the occluding surface's colour
+    after any residual misregistration, so its weight ramps from `floor` at the edge to 1 at `inner_px + ramp_px`.
+    Views that see the same texel away from an edge then win the MRF there."""
+    edge = geo_mask & ~ndimage.binary_erosion(geo_mask, structure=np.ones((3, 3), bool), border_value=0)
+    d = np.where(geo_mask, geo_depth, np.inf)
+    for dy, dx in ((0, 1), (1, 0), (0, -1), (-1, 0)):
+        nb = np.roll(d, (dy, dx), axis=(0, 1))
+        edge |= geo_mask & np.isfinite(nb) & (np.abs(nb - d) > 0.03 * np.minimum(nb, d))
+    dist = ndimage.distance_transform_edt(~edge)
+    return np.clip((dist - inner_px) / ramp_px, floor, 1.0).astype(np.float32)
+
+
+def material_detail(img: np.ndarray, valid: np.ndarray, size: int = 96, seed: int = 7) -> np.ndarray | None:
+    """High-pass texture of one fully painted square of this material, to tile over filled texels so they
+    carry the material's grain (plaster, stone, slate) instead of a flat colour. None if no such square."""
+    H, W = valid.shape
+    integral = valid.astype(np.int32).cumsum(0).cumsum(1)
+    rng = np.random.default_rng(seed)
+    ys_, xs_ = np.nonzero(valid)
+    if len(ys_) < size * size:
+        return None
+    for _ in range(400):
+        k = rng.integers(len(ys_))
+        y0, x0 = int(ys_[k]) - size // 2, int(xs_[k]) - size // 2
+        if y0 < 1 or x0 < 1 or y0 + size >= H or x0 + size >= W:
+            continue
+        full = integral[y0 + size - 1, x0 + size - 1] - integral[y0 - 1, x0 + size - 1] - integral[y0 + size - 1, x0 - 1] + integral[y0 - 1, x0 - 1]
+        if full == size * size:
+            patch = img[y0:y0 + size, x0:x0 + size].astype(np.float32)
+            return patch - ndimage.gaussian_filter(patch, (6, 6, 0))
+    return None
+
+
+def push_pull_fill(img: np.ndarray, valid: np.ndarray) -> np.ndarray:
+    """Fill invalid pixels from a weighted image pyramid of the valid ones (smooth, colour-continuous)."""
+    levels = [(img * valid[..., None], valid.astype(np.float32))]
+    while levels[-1][1].shape[0] > 1 and levels[-1][1].shape[1] > 1:
+        c, w = levels[-1]
+        H2, W2 = c.shape[0] // 2 * 2, c.shape[1] // 2 * 2
+        c2 = c[:H2, :W2].reshape(H2 // 2, 2, W2 // 2, 2, 3).sum(axis=(1, 3))
+        w2 = w[:H2, :W2].reshape(H2 // 2, 2, W2 // 2, 2).sum(axis=(1, 3))
+        levels.append((c2, w2))
+    c, w = levels[-1]
+    cur = c / np.maximum(w, 1e-9)[..., None]
+    for c, w in reversed(levels[:-1]):
+        # bilinear (not nearest) upsampling: nearest left visible square blocks in large filled areas
+        up = ndimage.zoom(cur, (c.shape[0] / cur.shape[0], c.shape[1] / cur.shape[1], 1), order=1, mode="nearest", grid_mode=True)
+        up = up[: c.shape[0], : c.shape[1]]
+        if up.shape[:2] != c.shape[:2]:
+            up = np.pad(up, ((0, c.shape[0] - up.shape[0]), (0, c.shape[1] - up.shape[1]), (0, 0)), mode="edge")
+        own = c / np.maximum(w, 1e-9)[..., None]
+        a = np.clip(w, 0.0, 1.0)[..., None]
+        cur = a * own + (1.0 - a) * up
+    return cur.astype(np.float32)
 
 
 def masked_box_blur(val: np.ndarray, w: np.ndarray, radius: int, passes: int = 2) -> np.ndarray:
@@ -437,6 +497,11 @@ def main():
     ap.add_argument("--atlas", type=int, default=2048)
     ap.add_argument("--bison-gate", action="store_true", help="Run on-the-fly baseten/bison-1 admission gate if views.json lacks bisonAdmission")
     ap.add_argument("--no-field-fusion", action="store_true", help="Disable WorldTrace Field+Landmark fusion (pure MRF Landmark ablation)")
+    ap.add_argument("--no-edge-guard", action="store_true", help="do not down-weight projections near silhouette/occlusion edges")
+    ap.add_argument("--no-view-color-match", action="store_true", help="do not match each view's colour to the cross-view consensus per material")
+    ap.add_argument("--no-consistency", action="store_true", help="keep projections where the views disagree (ghosts of painted features the geometry lacks)")
+    ap.add_argument("--consistency-thr", type=float, default=0.30, help="RGB distance between views' local colour above which a texel counts as inconsistent")
+    ap.add_argument("--flat-fill", action="store_true", help="fill unseen texels with one median colour per material (old behaviour)")
     ap.add_argument("--legacy-silhouette", action="store_true", help="old weighting and bbox snap from the backdrop-threshold silhouette IoU (A/B only)")
     ap.add_argument("--no-mapanything", action="store_true", help="ignore MapAnything maps even when present (exact v2 bake)")
     ap.add_argument("--ma-conf-floor", type=float, default=0.03, help="v3: weight multiplier kept for unconfirmed pixels so texels only they see still get paint")
@@ -643,6 +708,11 @@ def main():
         idx_v = idx_v[not_sky]
         cols = cols[not_sky]
         weight = (view_conf * (cos_a[not_sky] ** 3.0) / np.maximum(dist[not_sky], 1.0)).astype(np.float32)
+        if not args.no_edge_guard:
+            eg = edge_guard_map(geo_mask_v, geo_pos_v[..., 3].astype(np.float64))
+            egx = np.clip((u_img[idx_v] * (G - 1)).astype(np.int32), 0, G - 1)
+            egy = np.clip((v_img[idx_v] * (G - 1)).astype(np.int32), 0, G - 1)
+            weight = (weight * eg[egy, egx]).astype(np.float32)
 
         # v3: gate the projection weight by multi-view confidence (kills occlusion-boundary bleed), and
         # carry the per-pixel metric displacement into UV space with those same weights.
@@ -676,6 +746,86 @@ def main():
         sx = np.clip(xs[idx_v] // step, 0, mrf_w.shape[2] - 1)
         mrf_w[vi, sy, sx] = np.maximum(mrf_w[vi, sy, sx], weight)
         mrf_rgb[vi, sy, sx] = cols
+
+    # Per-view, per-material colour matching: on texels several views see, scale each view's colour to
+    # the cross-view median so neighbouring MRF regions from different views do not form a patchwork.
+    view_gains = {}
+    if not args.no_view_color_match:
+        slot_s = slot_map[::step, ::step][: mrf_w.shape[1], : mrf_w.shape[2]]
+        seen_s = mrf_w > 0
+        multi = seen_s.sum(axis=0) >= 2
+        for sid in range(len(slot_names)):
+            cells = multi & (slot_s == sid)
+            if cells.sum() < 50:
+                continue
+            stack = np.where(seen_s[:, cells][..., None], mrf_rgb[:, cells], np.nan)           # (V, N, 3)
+            target = np.nanmedian(stack, axis=0)
+            for vi in range(V_cnt):
+                ok = seen_s[vi, cells]
+                if ok.sum() < 30:
+                    continue
+                vc, tc = mrf_rgb[vi, cells][ok], target[ok]
+                gain = np.clip(np.median(tc, axis=0) / np.maximum(np.median(vc, axis=0), 1e-3), 0.8, 1.25).astype(np.float32)
+                view_gains[(vi, sid)] = gain
+        if view_gains:
+            for vi, samp in enumerate(per_view_samples):
+                if samp is None:
+                    continue
+                idx_v, cols, w = samp
+                tsl = tslots[idx_v]
+                for sid in range(len(slot_names)):
+                    g_ = view_gains.get((vi, sid))
+                    if g_ is not None:
+                        m_ = tsl == sid
+                        cols[m_] = np.clip(cols[m_] * g_[None, :], 0.0, 1.0)
+                sy = np.clip(ys[idx_v] // step, 0, mrf_w.shape[1] - 1)
+                sx = np.clip(xs[idx_v] // step, 0, mrf_w.shape[2] - 1)
+                mrf_rgb[vi, sy, sx] = cols
+
+    # Multi-view photo-consistency: a painted feature the geometry lacks (e.g. a porch canopy before the
+    # sculptor has built it) lands on different texels in each view, so the views disagree there; real
+    # surface texture agrees. Compare views' locally averaged colour per texel cell: with >= 3 views drop
+    # the outliers, with 2 views drop both (the texel is then filled from consistent neighbours).
+    consistency = None
+    if not args.no_consistency:
+        seen_s = mrf_w > 0
+        blurred = np.full(mrf_rgb.shape, np.nan, dtype=np.float32)
+        for vi in range(V_cnt):
+            wv = seen_s[vi].astype(np.float32)
+            if wv.sum() == 0:
+                continue
+            den = ndimage.gaussian_filter(wv, 1.5)
+            num = np.stack([ndimage.gaussian_filter(mrf_rgb[vi, ..., c] * wv, 1.5) for c in range(3)], axis=-1)
+            blurred[vi] = np.where((den > 0.3)[..., None] & seen_s[vi][..., None], num / np.maximum(den, 1e-6)[..., None], np.nan)
+        cnt = seen_s.sum(axis=0)
+        med = np.nanmedian(np.where(seen_s[..., None], blurred, np.nan), axis=0) if V_cnt else None
+        dev = np.linalg.norm(blurred - med[None], axis=-1)                              # (V, H, W), nan where unseen
+        reject = np.zeros_like(seen_s)
+        three = cnt >= 3
+        reject |= seen_s & three[None] & (np.nan_to_num(dev, nan=0.0) > args.consistency_thr)
+        if V_cnt >= 2:
+            # exactly two views: the pair's distance is twice each one's distance to their mean
+            two = cnt == 2
+            pair_bad = two & (np.nanmax(np.where(seen_s, np.nan_to_num(dev, nan=0.0), np.nan), axis=0) * 2.0 > args.consistency_thr)
+            reject |= seen_s & pair_bad[None]
+        # widen each view's rejected area by one cell: a ghost's faint outline sits just below the threshold
+        reject = np.stack([ndimage.binary_dilation(reject[vi], iterations=1) & seen_s[vi] for vi in range(V_cnt)])
+        mrf_w[reject] = 0.0
+        for vi, samp in enumerate(per_view_samples):
+            if samp is None:
+                continue
+            idx_v, cols, w = samp
+            sy = np.clip(ys[idx_v] // step, 0, mrf_w.shape[1] - 1)
+            sx = np.clip(xs[idx_v] // step, 0, mrf_w.shape[2] - 1)
+            keep = ~reject[vi, sy, sx]
+            per_view_samples[vi] = (idx_v[keep], cols[keep], w[keep]) if keep.any() else None
+        multi = cnt >= 2
+        consistency = {
+            "thresholdRgb": args.consistency_thr,
+            "multiViewCells": int(multi.sum()),
+            "rejectedViewSamplesPct": round(100.0 * float(reject.sum()) / max(1, int(seen_s.sum())), 2),
+            "cellsLeftUnpaintedPct": round(100.0 * float((multi & ~(mrf_w > 0).any(axis=0)).sum()) / max(1, int(multi.sum())), 2),
+        }
 
     # Solve MRF Single-Winner View Labels on 512x512 grid, then gather FULL-RES pixels from the winning view!
     labels_s = mrf_smooth_labels(mrf_w, mrf_rgb, cov_map[::step, ::step] > 0, iters=8)
@@ -784,7 +934,27 @@ def main():
                     fc = np.array([0.28, 0.31, 0.35], dtype=np.float32)
                 else:
                     fc = np.array([0.52, 0.50, 0.47], dtype=np.float32)
-            albedo[ys[unp], xs[unp]] = fc
+            if args.flat_fill or not ps.any() or "glow" in s:
+                albedo[ys[unp], xs[unp]] = fc
+            else:
+                # colour-continuous fill from this material's painted texels (atlas pyramid), shaded darker
+                # where the surface faces down (soffits, undersides), instead of one flat median colour
+                slot_valid = (slot_map == sid) & painted_mask & (cov_map > 0)
+                # robust source: clamp this material's colours to its 10th-90th percentile so leftover shadow
+                # or ghost texels next to a hole do not smear a dark halo into the fill
+                src_cols = albedo[slot_valid]
+                lo_c, hi_c = np.percentile(src_cols, 10, axis=0), np.percentile(src_cols, 90, axis=0)
+                robust = albedo.copy()
+                robust[slot_valid] = np.clip(src_cols, lo_c, hi_c)
+                filled = push_pull_fill(robust, slot_valid)
+                ny = nrm_map[ys[unp], xs[unp], 1]
+                shade = (0.74 + 0.26 * np.clip(ny + 1.0, 0.0, 1.0))[:, None]
+                val = filled[ys[unp], xs[unp]] * shade
+                det = material_detail(albedo, slot_valid)
+                if det is not None:
+                    P_ = det.shape[0]
+                    val = val + 0.85 * det[ys[unp] % P_, xs[unp] % P_]
+                albedo[ys[unp], xs[unp]] = np.clip(val, 0.0, 1.0)
 
     albedo_u8 = np.clip(albedo * 255.0, 0, 255).astype(np.uint8)
     Image.fromarray(dilate_atlas(albedo_u8, cov_map > 0, iters=8)).save(out_dir / "albedo.png")
@@ -905,6 +1075,10 @@ def main():
         "paintedPct": round(painted_pct, 2),
         "viewSilhouetteIous": view_ious,
         "viewWeighting": "legacy-silhouette-iou" if args.legacy_silhouette else "paint-registration",
+        "edgeGuard": not args.no_edge_guard,
+        "viewColorMatch": {"enabled": not args.no_view_color_match, "gains": {f"{vi}:{slot_names[sid]}": [round(float(x), 3) for x in g_] for (vi, sid), g_ in view_gains.items()}},
+        "unseenFill": "flat-median" if args.flat_fill else "push-pull",
+        "consistency": consistency,
         "viewRegistration": view_regs,
         "admittedViews": admitted_ids,
         "rejectedViews": rejected_ids,
