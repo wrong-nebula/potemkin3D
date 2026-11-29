@@ -2,7 +2,7 @@
 
 Measured 2026-11-29 on an Apple M1, 16 GB, macOS, branch `feat/coevolution-v3-mapanything`.
 Code `facebookresearch/map-anything@3d10cf7` (mapanything 1.1.4), weights `facebook/map-anything-apache@00f9c24` (Apache-2.0).
-Paint and sculpt spend: **$0**.
+Sections 1–10: $0 (synthetic fixture). Sections 11–16 (follow-up, same day): close-range captures and MPS ($0), plus real paid paint, a paint-model bake-off and a full paid loop; spend in §16.
 
 ## Verdict
 
@@ -13,7 +13,8 @@ Paint and sculpt spend: **$0**.
 - So v3 does not route "strictly by measured metric depth". It routes by metric depth only when a proposal clears 3× the run's own noise floor (3 of 8 proposals on the chapel, 4 of 8 on the watermill) and otherwise keeps the v2 normal-residual tier, saying so in `routingEvidence`.
 - The Metric POM relief term is switched off automatically on both assets for the same reason; baking it would emboss depth noise.
 - The confidence gate is too blunt: on fixtures with **no** hallucinations it still removed 57–59 % of candidate pixels, and it does not catch a fake feature painted on a wall when the depth anchor is on.
-- MapAnything did **not** run to completion on MPS on this machine. Every number below is CPU fp32.
+- MapAnything gives correct results on CPU only. On MPS, all-float16 runs about 4× faster but returns a wrong metric scale; the correct variants need more RAM than this machine has free (§12). Every accuracy number is CPU fp32.
+- **Follow-up (§11–§16):** close-range capture, the cheapest lever, cuts the noise floor about 3× but still does not resolve 15 mm, and 56 mm quoins stay invisible. On a real Seedream paint the noise floor is 103 mm. The verdict stands.
 
 `--depth-backend mapanything` is therefore opt-in. Nothing changes for existing runs.
 
@@ -178,3 +179,145 @@ python3 coevolution/benchmark_v3.py eval --fixture public/coevolution-v3-fixture
 ```
 
 `--reuse-raw` re-runs post-processing on the cached network output in seconds.
+
+---
+
+# Follow-up experiments (2026-11-29, later the same day)
+
+## 11. Close-range captures: the cheapest lever ($0), does not change the verdict
+
+`make_closeup_rigs.py` placed a 2×2 convergent rig (0.9 m × 0.6 m baseline) **3 m** in front of each of the three largest truly displaced features of the chapel fixture; `capture_views_offline.mjs --rig-json` captured them through the production harness. Camera parity passes on all three rigs. The low-frequency calibration radius is now physical (0.5 m on the surface, `--lf-lock-m`); a fixed 16 px radius is 0.5 m at 20 m but only 7 cm at 3 m, where it erased real features.
+
+| feature (true offset) | method | withheld-pixel error, median (mm) | error vs truth, median (mm) | error on structural pixels, median (mm) | structural F1 at 15 mm | cross-view, median (mm) |
+|---|---|---|---|---|---|---|
+| T01 porch canopy (572 mm) | v2 Depth-Anything | 158.5 | 172.1 | 239.4 | 0.29 | 184.0 |
+| | v3 pose+depth | 11.7 | 9.9 | 626.3 | 0.34 | 8.6 |
+| | v3 pose-only | 8.6 | 12.0 | 150.9 | 0.53 | 10.0 |
+| T02 quoins (57 mm) | v2 | 36.0 | 41.1 | 41.8 | 0.28 | 53.1 |
+| | v3 pose+depth | 12.1 | 14.0 | 57.7 | 0.13 | 7.0 |
+| | v3 pose-only | 10.0 | 12.3 | 59.3 | 0.20 | 7.3 |
+| T03 quoins (57 mm) | v2 | 57.5 | 57.7 | 53.3 | 0.25 | 57.2 |
+| | v3 pose+depth | 13.5 | 12.3 | 55.6 | 0.13 | 6.4 |
+| | v3 pose-only | 11.6 | 13.8 | 47.4 | 0.19 | 10.2 |
+
+- **The noise floor drops about 3×**, from 26–45 mm at 20 m to 9.7–12.6 mm at 3 m. Cross-view agreement reaches 6–10 mm. That still puts the resolvable threshold (3× noise) at 29–38 mm, so **15 mm is still not resolvable** (`structuralResolvable: false` on all six runs).
+- **5.6 cm quoins are not recovered at all**: the error on their pixels (47–59 mm) equals their height, i.e. MapAnything predicts the wall as flat there. v2 is no better.
+- **The large canopy is partly recovered by pose-only** (F1 0.53, error 151 of 572 mm). **pose+depth flattens it completely** (error 626 mm): the blockout depth anchor overrides the image. Inside the silhouette, pose-only is the right conditioning for finding structure.
+- On this synthetic texture (soft overcast shading, no cast shadows), real paint may give stronger cues. That is untested, because real paint at 3 m would need a close-range paint call per feature.
+
+## 12. MPS on this machine: runs, but only in a configuration that gives wrong results
+
+| configuration | result |
+|---|---|
+| float32 weights on MPS | reached 9.5 GB and thrashed swap; stopped after 4 min (first session) |
+| float16 weights, PyTorch 2.8 and 2.15 (before fixes) | `Index put requires the source and destination dtypes match` |
+| float16 weights after the dtype fixes | Metal **aborts the process**: `MPSNDArrayMatrixMultiplication ... Destination NDArray and Accumulator NDArray cannot have different datatype`, same on PyTorch 2.15, so it is not fixed upstream yet |
+| + per-layer input cast to weight dtype (`fp16` / `fp16-pure`) | **runs: 31–37 s vs 141 s on CPU, peak 6.7–7.5 GB**, but raw depth is 0.46× the CPU result, half the validity mask differs and predicted poses drift 20°: unusable |
+| float16 image encoder only, rest float32 (`fp16-encoder`) | needs more than 11.7 GB; aborted by the watchdog |
+
+- **Root cause of the abort**, found by tracing module inputs: the camera-translation encoder receives float32 input on a float16 layer, and Metal aborts on that mixed matmul instead of raising. `local_mapanything.py` now casts each weighted layer's inputs to its weight dtype when weights are half.
+- **Defaults are unchanged and correct:** `--precision auto` is float32, and `--device auto` picks MPS only with 10 GB of reclaimable RAM (3.1 GB here, so CPU). The float16 modes are documented as experimental in `--help`.
+- **Untested:** float32 or `fp16-encoder` on MPS with about 12 GB free, e.g. with other apps closed or on a 32 GB Mac.
+
+## 13. One real paint grid through v3 (paid)
+
+Seedream 5.5 painted the chapel gen-0 grid through the unchanged production path (`mv_grid_paint.mjs --depth-backend mapanything`, $0.043 + $0.0008 view gate). Then `run_coevolution_v3.mjs --offline-views` ran on it:
+
+| | synthetic target (§2–§7) | real Seedream paint |
+|---|---|---|
+| depth noise floor (held-out, mm) | 34 | **103** |
+| withheld-pixel MAE vs blockout (mm) | 100 | 238 |
+| candidate pixels suppressed by the confidence gate | 59 % | 78 % |
+| proposals routed by metric depth | 3 of 8 | **0 of 7** (resolvable threshold 308 mm) |
+| multi-view relief baked into POM | no | no |
+| overlap PSNR, ungated → gated (dB) | 26.7 → 27.1 | 17.7 → 18.4 |
+
+- **Real paint triples the noise floor.** Part of it is real (the paint adds a porch, a different tower top and bells, so "vs blockout" is not pure error); there is no ground truth to separate the two.
+- **Either way, nothing a real paint changes is measurable** at the four-corner rig.
+- The bake still gains about 0.7 dB from confidence gating.
+
+## 14. Paint-model bake-off (paid, one call per model)
+
+`paint_model_bench.mjs` sent the same 2×2 conditioning grid and the same production prompt to eight image models on OpenRouter. `score_paint_registration.py` then scored registration independently of the backdrop:
+
+- **edge ≤ 3 px**: the share of the blockout silhouette with a painted edge within 3 px.
+- **robust IoU**: silhouette overlap against a backdrop modelled as a smooth gradient.
+
+Quality and admission come from the existing view gate (bison-1).
+
+| model | edge ≤ 3 px (worst tile) | robust IoU | pipeline IoU | quality (1–5) | admitted | cost |
+|---|---|---|---|---|---|---|
+| google/gemini-3-pro-image | **0.947** (0.912) | **0.891** | 0.919 | 3.44 | 2/4 | $0.141 |
+| bytedance-seed/seedream-5-0-pro | 0.885 (0.832) | 0.741 | 0.641 | 3.59 | 3/4 | $0.090 |
+| google/gemini-nano-banana-2.1 | 0.882 (0.824) | 0.818 | 0.794 | 3.56 | 3/4 | $0.063 |
+| black-forest-labs/flux-3-image | 0.880 (0.739) | 0.732 | 0.473 | 3.57 | 3/4 | $0.048 |
+| bytedance-seed/seedream-5-5 (current default) | 0.870 (0.804) | 0.678 | 0.398 | **3.60** | **4/4** | $0.043 |
+| black-forest-labs/flux-3-image-klein | 0.859 (0.778) | 0.665 | 0.520 | 3.41 | 3/4 | **$0.014** |
+| openai/gpt-image-2.6-flare | 0.747 (0.613) | 0.842 | 0.833 | 3.53 | 4/4 | $0.188 |
+| qwen/qwen-image-3 | 0.445 (0.284) | 0.580 | 0.522 | 3.08 | 2/4 | $0.033 |
+
+- **Lowest silhouette error: Gemini 3 Pro Image.** 95 % of the silhouette has a painted edge within 3 px (median offset 0.24 px), and robust IoU is 0.89. But the gate admitted only 2 of 4 tiles (pose-drift probability 0.5), and it is 3× the price of Seedream 5.5.
+- **Best balance: Nano Banana 2.1.** It is second-best on robust IoU (0.82), 0.88 on edges, and 3.56 quality at $0.063.
+- **Cheapest that registers: FLUX 3 Klein**, at 0.86 on edges for $0.014. FLUX 3 Klein 4B/9B are not separately listed on OpenRouter; this is the listed `flux-3-image-klein`.
+- **Seedream 5.5**, the current default, has the best quality score and 4/4 admitted. Its registration is mid-pack (0.87), not as bad as its pipeline IoU says.
+- **The pipeline's own silhouette IoU mostly measures the backdrop.** It thresholds colour distance from the corner median, so a studio gradient or soft ground shadow counts as foreground: Seedream 5.5 scores 0.40 on it but 0.87 on edge registration. The existing auto-retry below 0.78 therefore fires on good paints. Replacing it with the edge measure is a cheap fix (not done; it changes v2 behaviour).
+- **Caveats:** one sample per model, one seed, one asset. Differences of a few hundredths are noise, and all quality scores fall between 3.4 and 3.6. GPT Image 2.6 Flare scores high IoU but low edge registration because it moves and resizes the building slightly (bbox scale 1.08).
+
+## 15. Mapillary-first texturing ("ZERO-CREDITS-POTEMKIN"): not as proposed
+
+A separate feasibility review (code, public docs and licences) plus real API metadata queries on 2026-11-29. Metadata only; no imagery was downloaded.
+
+| site (bbox) | images | captured | panoramas | sequences | pose fields populated | finding |
+|---|---|---|---|---|---|---|
+| SoHo, Greene St Broome–Spring | 97 | 2014–2020, **none since 2021** | 0 % | 5 | 100 % | all forward-facing, 3–8 m spacing: ≤ 2 frames see any facade point at ≤ 60° incidence |
+| Kyoto, Sannenzaka | 568 | 2013–2026 (45 since 2021) | 19 % | 31 | 94 % | best: a 2018 panorama walk, about 8 usable frames per point; recent captures are 12–14-frame panorama sequences, about 9 m apart |
+| Kyoto, Gion Shinbashi | 1,252 | 2017–2024 (931 since 2021) | 3 % | 37 | 100 % | recent sequences are forward-facing 1080p; the one sequence that passed the automatic gate has all 19 frames at one spot (no baseline), a false pass |
+
+- **MATCH does not exist.** The API searches by bbox, sequence, date, creator and camera, not by architectural typology, so typology matching would be hand-curated bboxes.
+- **ALIGN does not apply to a generic blockout.** Photos of a real building have that building's bays and floor heights. Registration only works for a blockout of that same building. Mapillary already provides its own SfM poses (`computed_rotation`, `computed_geometry`, `camera_parameters` on 94–100 % of images), which beat MapAnything's pose-free mode (6–53° error in §9).
+- **Licensing.** Imagery is CC BY-SA, so a baked atlas is very likely an adaptation and must itself be BY-SA with credits. Mapillary's terms also restrict commercial use and "mere redistribution". This needs a lawyer before any shipped game asset; open demo scenes are the low-risk use.
+- **The invariants do not hold.** "Zero seam bleed": the measured seam step is 0.11 even with exact cameras (§7). "< $0.15 per block" and "≥ 75 % fewer paint calls" are both unmeasured, and recorded block runs cost $0.96–4.44.
+- **Worth building, in order:**
+  1. A coverage and obliquity gate (½ day).
+  2. 1–3 rectified real facade crops as painter style references. This improves fidelity but adds about $0.008 per call and removes no calls (about 1 day).
+  3. Facade plane-fit and ortho-rectification from Mapillary's own poses (2–3 days), only for blockouts of specific real buildings.
+- **Do not build** MapAnything pose-free alignment or Metric POM from street imagery.
+- **Kill test:** the SoHo proof already fails on data (no frames since 2020, no side-facing coverage). Kyoto is marginal.
+
+## 16. Full paid loop, generations 0 → 5
+
+`run_coevolution_v3.mjs --allow-paid-paint` ran the full loop end to end, published to `public/coevolution-chapel-v3/`. Generations 0–2 came first; generations 3–5 were added with `COEVO_TOTAL_GENS=5 COEVO_RESUME_FROM_GEN=3`.
+
+Each generation:
+1. GPT-6.1 Terra sculpts parametric kitlib code (capped at $2.50 per generation; never reached).
+2. The geometry tool checks and audits the result, and MuJoCo 4.0 + CoACD audits physics and bell swing.
+3. Seedream 5.5 paints a 2×2 grid, anchored to the frozen generation-0 reference grid.
+4. MapAnything measures depth, then proposals, the depth-fused hull, guides and the confidence-gated bake run.
+
+v3 files are written as `v3_gen*`, so the tracked `v2_gen*` scripts were not touched.
+
+| gen | triangles | 0x8007 details | physics score / bell swings | sculptor turns, cost | paint cost | depth noise floor (mm) | mean normal residual (°) | proposals routed by metric | bake overlap PSNR ungated → gated (dB) |
+|---|---|---|---|---|---|---|---|---|---|
+| 0 | 1,330 | 0 | 100 / – | – | $0.088 (2 tries) | 98.9 | 17.62 | 1 of 8 | 17.9 → 18.7 |
+| 1 | 3,958 | 365 | 100 / yes | 28, $0.194 | $0.052 | 92.9 | 17.75 | 0 of 6 | 18.4 → 19.2 |
+| 2 | 7,294 | 676 | 100 / yes | 9, $0.080 | $0.052 | 91.4 | 17.95 | 0 of 6 | 18.0 → 18.8 |
+| 3 | 7,450 | 778 | 100 / yes | 9, $0.069 | $0.052 | 94.2 | 17.96 | 0 of 6 | 18.6 → 19.4 |
+| 4 | 7,690 | 2,810 | 100 / yes | 12, $0.083 | $0.052 | 91.3 | 18.00 | 1 of 6 | 18.6 → 19.4 |
+| 5 | 7,930 | 3,204 | 100 / yes | 7, $0.064 | $0.052 | 92.6 | 18.17 | 0 of 6 | 18.6 → 19.4 |
+
+- **The machinery works end to end.** Every generation produced valid, watertight geometry with physics score 100 and a free-swinging bell. Each sculptor pass cost $0.06–0.19, far under the cap.
+- **The sculptor used the noise information correctly.** From generation 3 on, its code notes that all metric proposals are below the noise floor and sizes elements from the painted views and existing datums.
+- **The loop's own convergence measure does not improve after generation 1.** Mean normal residual rises slightly (17.6° → 18.2°), and the depth noise floor stays at 91–99 mm. Generation 1 added the large elements (porch canopy, finial, bell). Generations 2–5 add centimetre-scale refinements and thousands of surface details, which neither the normal residual nor MapAnything can see from the 20 m four-corner rig.
+- **Paint is held still on purpose.** Each generation's paint is anchored to the frozen generation-0 landmark, so the target barely changes between generations.
+- **Confidence gating helps the bake in every generation** (+0.8 dB). The gate still suppresses 77 % of candidate pixels.
+- **Implication:** beyond generation 1–2 this loop has no measurement that rewards or penalises the refinements. Close-range per-feature captures (§11), or an image-space comparison at higher resolution, would be needed before more generations are worth paying for.
+
+## 17. Spend for the follow-up
+
+| item | cost |
+|---|---|
+| One real Seedream 5.5 grid + view gate (§13) | $0.044 |
+| Paint-model bake-off: 8 models + view gate (§14) | $0.627 |
+| Full loop gens 0–5: 6 paints, 5 sculptor passes, gates (§16) | $0.846 (`state.json` records $0.837) |
+| Mapillary metadata queries, close-range captures, MPS runs | $0 |
+| **Total** | **≈ $1.52** |
