@@ -35,6 +35,16 @@ def font(size: int):
     return ImageFont.load_default()
 
 
+# MuJoCo X-ray renders are 960x720 with the model centred and a legend strip at the bottom
+XRAY_SQUARE = (182, 70, 782, 670)
+
+
+def xray_square(src: Path):
+    """Square crop of a MuJoCo X-ray around the model (drops the empty margins and the legend strip)."""
+    im = Image.open(src).convert("RGB")
+    return im.crop(XRAY_SQUARE) if im.size == (960, 720) else im
+
+
 def read_json(p: Path):
     return json.loads(p.read_text()) if p.is_file() else None
 
@@ -144,10 +154,43 @@ def stage_times(log: Path | None) -> dict:
     return {"totalMinutes": round((last - first) / 60.0, 1) if first is not None else None, "genStartMinutes": {str(k): round(v / 60.0, 1) for k, v in sorted(gen_start.items())}}
 
 
+def sculptor_reports(log: Path | None) -> dict[int, dict]:
+    """Per generation, the sculptor's own final report from the run log ({"ok": .., "turns": N, "costUsd": X}).
+
+    Before the agent_sculptor fix, state.json missed the text-only last turn and the quality-gate calls, so
+    the report is the better spend figure for runs from before it.
+    """
+    if not log or not log.is_file():
+        return {}
+    out, gen = {}, None
+    for line in log.read_text(errors="ignore").splitlines():
+        m = re.search(r"\[Agent Gen (\d+) ", line)
+        if m:
+            gen = int(m.group(1))
+            continue
+        i = line.find('{"ok": ')
+        if gen is None or i < 0 or '"turns"' not in line:
+            continue
+        try:
+            rep = json.loads(line[i:])
+        except ValueError:
+            continue
+        if "costUsd" in rep:
+            out[gen] = {"turns": int(rep.get("turns") or 0), "costUsd": float(rep["costUsd"])}
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--run", required=True, help="public/<prefix> folder of a finished run")
     ap.add_argument("--log", default=None)
+    ap.add_argument("--previous-state", default=None, help="state.json of an earlier run whose 3D models are gone")
+    ap.add_argument("--previous-sheet", default=None, help="that run's gen 0..N progression sheet (geometry row over paint row)")
+    ap.add_argument("--previous-grid", default=None, help="that run's final painted 2x2 grid")
+    ap.add_argument("--previous-xray", default=None, help="that run's final MuJoCo collision X-ray, shown beside the final grid")
+    ap.add_argument("--previous-label", default="earlier Seedream run")
+    ap.add_argument("--previous-total-usd", type=float, default=None, help="that run's real spend, if known (its state.json undercounts)")
+    ap.add_argument("--bake-fix-sheet", default=None, help="before/after bake comparison sheet; its last row is shown")
     args = ap.parse_args()
     run = Path(args.run)
     out = run / "demo"
@@ -156,10 +199,12 @@ def main():
 
     gens = []
     total_paint = 0.0
+    reports = sculptor_reports(Path(args.log) if args.log else None)
+    unlogged = 0.0                      # sculptor spend the run state missed
     for i, g in enumerate(st["generations"]):
         gd = run / f"gen{i}"
-        if g.get("status") != "complete" or not (gd / "model.glb").is_file():
-            break                       # only finished generations, in order
+        if not (gd / "model.glb").is_file():
+            break                       # generations with geometry, in order (the last may be unfinished)
         geo, phys = g.get("geometry") or {}, g.get("physics") or {}
         views = read_json(gd / "views" / "views.json") or {}
         meta = read_json(gd / "views" / "mapanything_meta.json") or {}
@@ -167,6 +212,11 @@ def main():
         bake = read_json(gd / "projected" / "bake.manifest.json") or {}
         turns = g.get("agentTurns") or []
         sculpt_cost = round(sum(float(t.get("costUsd") or 0) for t in turns), 4)
+        n_logged = len(turns)
+        if i in reports and reports[i]["costUsd"] > sculpt_cost:
+            unlogged += reports[i]["costUsd"] - sculpt_cost
+            sculpt_cost = round(reports[i]["costUsd"], 4)
+            n_logged = max(n_logged, reports[i]["turns"])
         paint_cost = float(views.get("paintCostUsd") or 0)
         total_paint += paint_cost
         n_turns = turns_strip(gd, out / f"gen{i}_turns.png") if i > 0 else 0
@@ -174,7 +224,7 @@ def main():
             "gen": i,
             "triangles": geo.get("triangles"), "details": geo.get("details0x8007"), "materials": len(geo.get("materials") or []),
             "physicsScore": phys.get("physicsScore"), "bellFreeSpin": (phys.get("spinTest") or {}).get("freeSpin"),
-            "sculptTurns": len(turns) or n_turns, "sculptCostUsd": sculpt_cost, "paintCostUsd": round(paint_cost, 4),
+            "sculptTurns": n_logged or n_turns, "sculptCostUsd": sculpt_cost, "paintCostUsd": round(paint_cost, 4),
             "paintModel": views.get("paintModel") or views.get("painter"),
             "registration": views.get("meanRegistration"), "registrationAligned": views.get("meanAlignedRegistration"),
             "noiseFloorMm": meta.get("metricNoiseFloorMm"), "depthRuntimeS": meta.get("runtime_s"), "depthDevice": meta.get("device"),
@@ -183,6 +233,11 @@ def main():
             "overlapPsnrDb": (bake.get("metricPom") or {}).get("overlapPsnrDb_gated"), "atlas": bake.get("atlas"),
             "hasTurns": (out / f"gen{i}_turns.png").is_file(),
             "hasXray": (gd / "mujoco_xray.png").is_file(),
+            "clipCounts": {k: (read_json(gd / "mujoco_audit.json") or {}).get(k) for k in ("buriedOrDuplicate", "crossMaterialClips", "sameMaterialClips")},
+            "bellRotationDeg": (phys.get("spinTest") or {}).get("rotationDeg"),
+            "complete": g.get("status") == "complete",
+            "bellContacts": (phys.get("spinTest") or {}).get("maxContacts"),
+            "hasPaint": (gd / "views" / "mv_grid_painted.png").is_file(),
             "summary": (g.get("agentSummary") or "")[:400],
             "turnFrames": turn_frames(gd, out, i) if i > 0 else [],
             "codeAdded": code_added(gd) if i > 0 else [],
@@ -192,11 +247,53 @@ def main():
     v0 = read_json(run / "gen0" / "views" / "views.json") or {}
     demo = {
         "title": st.get("title"), "paintModel": v0.get("paintModel") or v0.get("painter"),
-        "costUsd": st.get("costUsd"), "totalCostUsd": round(float((st.get("costUsd") or {}).get("openrouter") or 0), 4),
+        "costUsd": st.get("costUsd"), "totalCostUsd": round(float((st.get("costUsd") or {}).get("openrouter") or 0) + unlogged, 4),
+        "stateCostUsd": round(float((st.get("costUsd") or {}).get("openrouter") or 0), 4),
         "gens": gens, "gen0Registration": regs, "hasDeltaGrid": has_delta,
         "cameras": [{"id": v["id"], "position": v["position"], "target": v["target"], "fov": v["fov"]} for v in v0.get("views", [])],
         "timing": stage_times(Path(args.log) if args.log else None),
     }
+    for i in range(len(demo["gens"])):
+        if (run / f"gen{i}" / "mujoco_xray.png").is_file():
+            xray_square(run / f"gen{i}" / "mujoco_xray.png").save(out / f"gen{i}_xray.png")
+    if args.previous_state and Path(args.previous_state).is_file():
+        ps = json.loads(Path(args.previous_state).read_text())
+        # without that run's log its state total is a lower bound (see sculptor_reports); per-generation
+        # sculptor spend from its state is never exact
+        state_total = round(float((ps.get("costUsd") or {}).get("openrouter") or 0), 4)
+        prev = {"label": args.previous_label, "totalCostUsd": args.previous_total_usd or state_total, "stateCostUsd": state_total,
+                "costLowerBound": args.previous_total_usd is None, "perGenSpendExact": False, "gens": []}
+        for i, g in enumerate(ps.get("generations", [])):
+            ge, ph, turns = g.get("geometry") or {}, g.get("physics") or {}, g.get("agentTurns") or []
+            prev["gens"].append({"gen": i, "triangles": ge.get("triangles"), "details": ge.get("details0x8007"), "physicsScore": ph.get("physicsScore"),
+                                 "bellFreeSpin": (ph.get("spinTest") or {}).get("freeSpin"), "sculptTurns": len(turns),
+                                 "sculptCostUsd": round(sum(float(t.get("costUsd") or 0) for t in turns), 4)})
+        if args.previous_sheet:
+            im = Image.open(args.previous_sheet).convert("RGB")
+            im.save(out / "prev_progression.png")
+            prev["sheet"] = {"file": "prev_progression.png", "w": im.width, "h": im.height, "x0": 10, "step": 340, "cell": 330, "topY": 28, "botY": 370}
+        if args.previous_grid:
+            grid = Image.open(args.previous_grid).convert("RGB")
+            grid.save(out / "prev_final_grid.png")
+            prev["finalGrid"] = "prev_final_grid.png"
+            if args.previous_xray and Path(args.previous_xray).is_file():
+                # one wide still: final painted grid | collision X-ray, both 1000 px tall
+                xr = xray_square(Path(args.previous_xray))
+                gh = 1000
+                grid = grid.resize((round(grid.width * gh / grid.height), gh), Image.LANCZOS)
+                xr = xr.resize((round(xr.width * gh / xr.height), gh), Image.LANCZOS)
+                gap = 24
+                comp = Image.new("RGB", (grid.width + gap + xr.width, gh), (24, 26, 31))
+                comp.paste(grid, (0, 0))
+                comp.paste(xr, (grid.width + gap, 0))
+                comp.save(out / "prev_final.png")
+                prev["final"] = {"file": "prev_final.png", "w": comp.width, "h": comp.height, "split": grid.width + gap // 2}
+        demo["previous"] = prev
+    if args.bake_fix_sheet and Path(args.bake_fix_sheet).is_file():
+        im = Image.open(args.bake_fix_sheet).convert("RGB")
+        # last row of the sheet, without its text label
+        im.crop((0, im.height - 412 - 10, im.width, im.height - 10)).save(out / "bake_fixed_row.png")
+        demo["bakeFixedRow"] = "bake_fixed_row.png"
     (out / "demo.json").write_text(json.dumps(demo, indent=2))
     print(json.dumps({"ok": True, "gens": len(gens), "out": str(out), "totalCostUsd": demo["totalCostUsd"], "timing": demo["timing"]}))
 

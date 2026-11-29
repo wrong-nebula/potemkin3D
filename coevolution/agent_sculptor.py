@@ -591,6 +591,13 @@ def main():
 
         if not tool_calls:
             print(f"    (no tool calls, text len={len(assistant_text)})")
+            # a text-only turn is billed too: log it so state.json's spend matches OpenRouter's
+            bump_state(lambda st: (
+                st["costUsd"].__setitem__("openrouter", round(st["costUsd"]["openrouter"] + turn_cost, 4)),
+                st["generations"][args.gen]["agentTurns"].append(
+                    {"turn": turn, "elapsedSec": round(time.time() - t0, 1), "costUsd": round(turn_cost, 4), "thought": assistant_text[:400], "tools": []}
+                ),
+            ))
             if last_valid_metrics and last_valid_metrics["valid"] and turn >= 3:
                 final_summary = assistant_text
                 break
@@ -714,7 +721,11 @@ def main():
                                 metrics["bisonFloatingOrClipped"] = bison["floatingOrClipped"]
                                 metrics["bisonBoxyOrSparse"] = bison["boxyOrSparse"]
                                 metrics["bisonLandmarkDrift"] = bison["landmarkDrift"]
-                                total_cost += float(bison.get("costUsd", 0.0))
+                                # the quality gate is an OpenRouter call: bill it to this turn
+                                bison_cost = float(bison.get("costUsd", 0.0))
+                                total_cost += bison_cost
+                                turn_cost += bison_cost
+                                turn_log["costUsd"] = round(turn_cost, 4)
 
                     if valid:
                         last_valid_code = build_py.read_text()

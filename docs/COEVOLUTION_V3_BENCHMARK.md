@@ -321,7 +321,8 @@ v3 files are written as `v3_gen*`, so the tracked `v2_gen*` scripts were not tou
 | Paint-model bake-off: 8 models + view gate (§14) | $0.627 |
 | Full loop gens 0–5: 6 paints, 5 sculptor passes, gates (§16) | $0.846 (`state.json` records $0.837) |
 | Mapillary metadata queries, close-range captures, MPS runs | $0 |
-| **Total** | **≈ $1.52** |
+| FLUX 3 Klein loop, gens 0–1 (§19) | $0.215 (`state.json` records $0.209) |
+| **Total** | **≈ $1.73** |
 
 ## 18. Silhouette check replaced by paint registration (2026-11-29)
 
@@ -408,3 +409,92 @@ The margin is narrow, so treat 0.88–0.92 as a judgement call. A false rejectio
 - One sample per model, one asset.
 
 Tests: `coevolution/test_paint_registration.py` (7, synthetic: a backdrop gradient the old IoU fails on, recovered shift and scale, gross misregistration, blank paint, close-ups with and without depth) pass under both Python environments.
+
+## 19. Bake artefact fixes, FLUX 3 Klein run, demo video (2026-11-30)
+
+### Bake artefacts
+
+Baked results from §16 showed four kinds of artefact:
+
+- **Ghost decals:** a painted porch canopy smeared onto a flat wall, because each view projects a feature the geometry lacks onto different texels.
+- **Halos:** backdrop colour along silhouette and occlusion edges.
+- **Patchwork:** per-view brightness steps between MRF regions.
+- **Flat unseen faces:** a single median colour on every texel no view saw.
+
+`bake_v2_mrf_poisson.py` now addresses each one. Each fix can be switched off for A/B testing, and the manifest records which were on.
+
+| artefact | fix | flag to switch it off |
+|---|---|---|
+| ghost decals | multi-view photo-consistency. Where views' local colour disagrees by more than 0.30 RGB, the outlier view (or both of two views) is dropped, widened by one cell. | `--no-consistency` (`--consistency-thr`) |
+| halos | projections within a few pixels of silhouette and occlusion edges are down-weighted | `--no-edge-guard` |
+| patchwork | each view's colour is matched per material to the cross-view median before the MRF | `--no-view-color-match` |
+| flat unseen faces | bilinear push-pull fill from the material's robustly clamped (10–90 %) colours, darker on downward faces, plus tiled grain from a real painted patch | `--flat-fill` |
+
+**A/B on Klein generation 0** (same views, MapAnything maps, registration weighting and 2048 atlas; reproduced on 2026-11-30, about 33 s per bake, $0):
+
+| | fixes off | fixes on |
+|---|---|---|
+| RGB step across MRF seams, before / after stitching | 0.2719 / 0.2611 | **0.1879 / 0.1800** |
+| MRF seam edges | 35,305 | **28,573** |
+| overlap PSNR on texels seen by ≥ 2 views, ungated / gated | 18.76 / 19.36 dB | 19.06 / 19.54 dB |
+| projected-height step across seams | 0.225 mm | 0.154 mm |
+| view samples rejected as inconsistent | – | 12.57 % |
+| texels painted from views / filled | 85.69 % / flat median | 76.42 % / push-pull |
+
+- The ghost canopy is gone in the A/B sheet (`public/coevolution-v3-fixture/results/…_klein_gen0_ab5.png`).
+- The painted share drops because rejected cells are filled instead of keeping a ghost.
+- Seam step and PSNR are measured on the colour-matched views, so part of the gain comes from the fix itself. The visual sheet is the stronger evidence.
+
+### Painter and robustness
+
+- **FLUX 3 Klein is the default painter** (`COEVO_PAINT_MODEL` or `--paint-model` switch it). It registered 0.985 after the snap in §18 at $0.014 per grid.
+- **Physics checks can no longer hang a run:**
+  - the sculptor kills the whole process group on timeout, so orphaned bell tests no longer starve the CPU;
+  - CoACD runs in a spawned child, 30 s per call, 120 s in total, on at most 6,000 triangles. A 45-minute hang now takes about 32 s.
+- **Resume and guards:** `COEVO_RESUME_FROM_GEN` and `COEVO_RESUME_SKIP_SCULPT` restart a stopped generation without paying for the sculptor again. MapAnything refuses to start below `COEVO_MIN_FREE_DISK_GB` (default 3 GB).
+- **Spend accounting fix:** `agent_sculptor.py` did not add two kinds of billed call to `state.json`, so recorded spend was low by about 4 % of sculptor cost:
+  - its text-only last turn;
+  - its bison-1 quality-gate calls.
+
+  Both are now logged. `make_v3_demo_assets.py --log` prefers the sculptor's own report for older runs.
+
+### Klein run (`public/coevolution-chapel-v3-klein/`): stopped after generation 1
+
+| gen | triangles | 0x8007 details | physics | sculptor | paint | registration as painted → aligned |
+|---|---|---|---|---|---|---|
+| 0 | 1,330 | 0 | 100 / – | – | $0.015 | 0.959 → 0.984 |
+| 1 | 3,790 | 189 | 100, 0 clips; **bell jammed** (4 contacts, turns 3.7°) | 29 turns, $0.170 | $0.030 (2 tries + view gate) | 0.949 → 0.966 |
+
+- Generation 0 is complete: noise floor 71.6 mm and 8 proposals (6 structural, 2 surface relief). It was re-baked with the fixed baker.
+- Generation 1 never got depth, proposals or a bake:
+  1. The disk filled twice: once while capturing, once at MapAnything's free-disk guard.
+  2. After old runs and caches were removed, the third paint attempt got HTTP 402 because the OpenRouter account had no credit.
+- The run was not continued: no further paid calls by decision. Spend: $0.215.
+
+### Tech demo video
+
+The video is 91 s, 1080p30, deterministic, and costs $0 to re-render:
+
+- `coevolution/make_v3_demo_assets.py` packs the run's facts and stills into `<run>/demo/`.
+- `coevolution/render_v3_demo.mjs` steps `coevolution-v3-demo.html` frame by frame into ffmpeg.
+
+It covers:
+
+1. Capture, paint, registration, depth, proposals and bake on Klein generation 0. The bake is shown as static renders.
+2. The sculptor's code and previews, the generation 0 → 1 morph and the MuJoCo audit.
+3. The stop, followed by generations 2–5 from the §16 Seedream run as its own static renders, labelled as that run, with the final grid and collision hulls.
+
+All 3D in the video is clay with a light triangle wireframe. Baked textures appear only as stills.
+
+```
+python3 coevolution/make_v3_demo_assets.py --run public/coevolution-chapel-v3-klein --log public/coevolution-v3-fixture/klein_run.log \
+  --previous-state public/coevolution-v3-fixture/results/coevolution-chapel-v3_state.json --previous-total-usd 0.846 \
+  --previous-sheet <gen0-5 sheet> --previous-grid <gen5 grid> --previous-xray <gen5 xray> \
+  --bake-fix-sheet public/coevolution-v3-fixture/results/coevolution-v3-fixture_bakeab2_coevolution-chapel-v3-klein_gen0_ab5.png
+node coevolution/render_v3_demo.mjs --run /coevolution-chapel-v3-klein --out coevolution_v3_demo.mp4
+```
+
+### What was deleted for disk space
+
+- With the user's approval, old co-evolution runs (2.4 GB, including the §16 run folder `public/coevolution-chapel-v3/` with its GLBs and bakes) and app caches (0.8 GB) were removed when the disk filled during the Klein run.
+- Their key outputs were kept in `public/coevolution-v3-fixture/results/` (13 files: states, benchmark JSONs, the A/B sheets), which is why the video shows generations 2–5 as stills.
