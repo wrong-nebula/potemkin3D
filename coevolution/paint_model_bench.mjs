@@ -4,8 +4,8 @@
  *
  * Sends the SAME `mv_grid_input.png` and the SAME pipeline prompt to several image models on
  * OpenRouter's images endpoint, then scores every result the way the pipeline does:
- *   - per-tile silhouette IoU against the exact `geo_nrm.bin` masks (how well the paint stays registered)
- *   - framing drift: painted-foreground bbox vs geometry bbox (scale ratio, centre offset in px at G)
+ *   - paint-to-blockout registration per tile (paint_registration.py: oriented-edge chamfer as painted and
+ *     after the best small shift/scale), plus the legacy backdrop-threshold silhouette IoU for comparison
  *   - bison-1 view admission (quality score, admit/reject, pose-drift probability), ~$0.0002 per tile
  *
  *   node coevolution/paint_model_bench.mjs --views-dir <views dir with clay tiles + G-buffers> \
@@ -102,34 +102,24 @@ async function paint(model, prompt, refUrl, seed, outPath) {
 }
 
 const PY_SCORE = `
-import json, sys, numpy as np
+import json, sys
+from pathlib import Path
 from PIL import Image
-grid, out_dir, views_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+sys.path.insert(0, sys.argv[5])
+import paint_registration as pr
+grid, out_dir, views_dir = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
 views = json.loads(sys.argv[4])
 im = Image.open(grid).convert('RGB')
 W, H = im.size
 hw, hh = W // 2, H // 2
-res = []
+tiles = []
 for v, b in zip(views, [(0, 0, hw, hh), (hw, 0, W, hh), (0, hh, hw, H), (hw, hh, W, H)]):
     tile = im.crop(b).resize((1024, 1024), Image.Resampling.LANCZOS)
-    tile.save(out_dir + '/' + v['id'] + '_tile.png')
-    G = v['gbuffSize']
-    gm = np.frombuffer(open(views_dir + '/' + v['geoNrmBin'], 'rb').read(), dtype=np.float32).reshape((G, G, 4))[::-1, :, 3] > 0.5
-    arr = np.asarray(tile.resize((G, G), Image.Resampling.BILINEAR), dtype=np.float32) / 255.0
-    bg = np.median(np.concatenate([arr[:16, :16].reshape(-1, 3), arr[:16, -16:].reshape(-1, 3)]), axis=0)
-    fg = np.linalg.norm(arr - bg[None, None, :], axis=-1) > 0.055
-    ys = np.where(gm.any(axis=1))[0]
-    if len(ys):
-        fg[min(G, int(ys.max()) + 4):, :] = False
-    iou = float((gm & fg).sum()) / max(1, int((gm | fg).sum()))
-    def box(m):
-        yy, xx = np.where(m)
-        return (xx.min(), yy.min(), xx.max(), yy.max()) if len(yy) else (0, 0, 1, 1)
-    g, f = box(gm), box(fg)
-    scale = float(np.sqrt(((f[2] - f[0]) * (f[3] - f[1])) / max(1.0, (g[2] - g[0]) * (g[3] - g[1]))))
-    off = float(np.hypot((f[0] + f[2] - g[0] - g[2]) / 2.0, (f[1] + f[3] - g[1] - g[3]) / 2.0))
-    res.append({'id': v['id'], 'iou': round(iou, 3), 'bboxScale': round(scale, 3), 'bboxCentreOffsetPx': round(off, 1)})
-print(json.dumps({'size': [W, H], 'tiles': res}))
+    tile.save(out_dir / (v['id'] + '_tile.png'))
+    r = pr.score_image(tile, *pr.load_view_geometry(views_dir, v))
+    r['id'] = v['id']
+    tiles.append(r)
+print(json.dumps({'size': [W, H], 'tiles': tiles, **pr.summarize(tiles)}))
 `;
 
 async function main() {
@@ -149,12 +139,11 @@ async function main() {
     const gridPath = path.join(dir, 'grid.png');
     const r = { model, ...(await paint(model, prompt, refUrl, seed, gridPath).catch((e) => ({ ok: false, error: String(e.message).slice(0, 160) }))) };
     if (r.ok) {
-      const sc = JSON.parse(execFileSync('python3', ['-c', PY_SCORE, gridPath, dir, viewsDir, JSON.stringify(manifest.views)], { encoding: 'utf8' }).trim().split('\n').pop());
+      const sc = JSON.parse(execFileSync('python3', ['-c', PY_SCORE, gridPath, dir, viewsDir, JSON.stringify(manifest.views), HERE], { encoding: 'utf8' }).trim().split('\n').pop());
       r.outputSize = sc.size;
       r.tiles = sc.tiles;
-      r.meanIou = +(sc.tiles.reduce((s, t) => s + t.iou, 0) / sc.tiles.length).toFixed(3);
-      r.minIou = Math.min(...sc.tiles.map((t) => t.iou));
-      r.meanBboxScale = +(sc.tiles.reduce((s, t) => s + t.bboxScale, 0) / sc.tiles.length).toFixed(3);
+      r.registration = { meanRegistration: sc.meanRegistration, meanAligned: sc.meanAligned, minAligned: sc.minAligned, accepted: sc.accepted };
+      r.meanIou = sc.meanLegacyIou;   // legacy backdrop-threshold IoU, for comparison only
       if (!args['no-bison']) {
         const adm = await Promise.all(manifest.views.map((v) => evaluatePaintedViewAdmission({
           clayPath: path.join(viewsDir, v.clay), paintedPath: path.join(dir, `${v.id}_tile.png`), landmarkTilePath: null, viewId: v.id, assetName: rig,
@@ -169,7 +158,7 @@ async function main() {
       }
     }
     results.push(r);
-    console.log(JSON.stringify({ model, ok: r.ok, meanIou: r.meanIou, minIou: r.minIou, bboxScale: r.meanBboxScale, quality: r.bison?.meanQuality, admitted: r.bison ? `${r.bison.admitted}/${r.bison.judged}` : null, costUsd: r.costUsd, s: r.seconds && +r.seconds.toFixed(1), error: r.error }));
+    console.log(JSON.stringify({ model, ok: r.ok, registration: r.registration?.meanRegistration, aligned: r.registration?.meanAligned, accepted: r.registration?.accepted, legacyIou: r.meanIou, quality: r.bison?.meanQuality, admitted: r.bison ? `${r.bison.admitted}/${r.bison.judged}` : null, costUsd: r.costUsd, s: r.seconds && +r.seconds.toFixed(1), error: r.error }));
   }
   const total = results.reduce((s, r) => s + (Number.isFinite(r.costUsd) ? r.costUsd : 0) + (r.bison?.costUsd || 0), 0);
   fs.writeFileSync(path.join(benchDir, 'results.json'), JSON.stringify({ rig, seed, prompt: 'MV_PROMPTS[rig].discover', triesPerModel: 1, totalCostUsd: +total.toFixed(4), results }, null, 2));

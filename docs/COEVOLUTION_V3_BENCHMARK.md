@@ -260,6 +260,7 @@ Quality and admission come from the existing view gate (bison-1).
 - **Best balance: Nano Banana 2.1.** It is second-best on robust IoU (0.82), 0.88 on edges, and 3.56 quality at $0.063.
 - **Cheapest that registers: FLUX 3 Klein**, at 0.86 on edges for $0.014. FLUX 3 Klein 4B/9B are not separately listed on OpenRouter; this is the listed `flux-3-image-klein`.
 - **Seedream 5.5**, the current default, has the best quality score and 4/4 admitted. Its registration is mid-pack (0.87), not as bad as its pipeline IoU says.
+- **Superseded by §18:** the edge measure above was a first version. Re-scored with the final registration score, the ranking changes. §18 has the current table.
 - **The pipeline's own silhouette IoU mostly measures the backdrop.** It thresholds colour distance from the corner median, so a studio gradient or soft ground shadow counts as foreground: Seedream 5.5 scores 0.40 on it but 0.87 on edge registration. The existing auto-retry below 0.78 therefore fires on good paints. Replacing it with the edge measure is a cheap fix (not done; it changes v2 behaviour).
 - **Caveats:** one sample per model, one seed, one asset. Differences of a few hundredths are noise, and all quality scores fall between 3.4 and 3.6. GPT Image 2.6 Flare scores high IoU but low edge registration because it moves and resizes the building slightly (bbox scale 1.08).
 
@@ -321,3 +322,89 @@ v3 files are written as `v3_gen*`, so the tracked `v2_gen*` scripts were not tou
 | Full loop gens 0–5: 6 paints, 5 sculptor passes, gates (§16) | $0.846 (`state.json` records $0.837) |
 | Mapillary metadata queries, close-range captures, MPS runs | $0 |
 | **Total** | **≈ $1.52** |
+
+## 18. Silhouette check replaced by paint registration (2026-11-29)
+
+The pipeline's "silhouette IoU" thresholded colour distance from the top-corner backdrop. Studio gradients, vignettes and soft ground shadows therefore counted as foreground: Seedream 5.5 paints that sit almost exactly on the blockout scored 0.36–0.48, below the 0.78 retry threshold. In the baker the same IoU was computed from the MapAnything validity mask instead, so every view scored about 0.98 there. The bbox snap and the view weighting therefore never did anything on MapAnything runs.
+
+**New: `coevolution/paint_registration.py`** (numpy + scipy + Pillow, runs under the painter's system Python):
+
+1. Painted edges above the 80th gradient percentile are binned by orientation (8 bins, ±1-bin tolerance).
+2. Each blockout silhouette pixel looks up the distance to the nearest painted edge of matching orientation. Occlusion edges inside the building are added only for close-ups with fewer than 300 outer-silhouette pixels; a view with no usable cue gets no verdict.
+3. A search over shift (±16 px at G = 512) and scale (±6 %) finds the best alignment.
+
+It reports `score` (share of silhouette pixels within 3 px of a matching edge, as painted), `aligned` (the same after the best alignment) and the alignment itself.
+
+| where | before | now |
+|---|---|---|
+| `mv_grid_paint.mjs` split, ranking, early stop | IoU ≥ 0.78 (gate off); `2.2 × IoU` in the rank | every measurable tile `aligned` ≥ 0.90; `2.2 × mean aligned − 1.0 if rejected` in the rank; legacy IoU still logged |
+| `views.json`, `state.json`, landmark bank | `meanSilhouetteIou` | `meanRegistration`, `meanAlignedRegistration`, `registrationAccepted` + per-view `registration`; legacy field kept |
+| `bake_v2_mrf_poisson.py` snap | painted-foreground bbox vs blockout bbox, gated on IoU ≥ 0.65 | the found alignment, applied when it gains ≥ 3 % of silhouette pixels |
+| `bake_v2_mrf_poisson.py` view weight | `IoU⁵` (≥ 0.68) else `0.02·IoU³` | `aligned⁸`; unmeasurable views keep weight 1; `--legacy-silhouette` restores the old path for A/B |
+| `paint_model_bench.mjs` | IoU + bbox | the same score; `paint_registration.py bench` re-scores; `score_paint_registration.py` removed |
+| Observatory | "Mean IoU" | "Registration x → y aligned" |
+
+Not changed: the v1 pipeline (`capture_and_paint.mjs`, `bake_generation.py`) still uses its own IoU, and `local_depthpro2.py` still writes `meanSilhouetteIou` from its depth mask.
+
+**Calibration: 52 labelled cases, $0.** The labelled set:
+
+- **Good:** synthetic fixtures; 12 real paid Seedream tiles from generations 0, 3 and 5; 6 bench models × 2 tiles; real tiles shifted by 4/8/16 px or scaled by 1.03/1.05 (offsets the snap should undo).
+- **Bad:** Qwen (reframed); a 24 px shift, which is beyond the search range; 10 % scale; 4° rotation; a 24 px shift buried in random line clutter; a blank backdrop.
+
+Six scorer settings were compared by the margin between the worst good and best bad `aligned` score:
+
+| setting | worst good | best bad | margin |
+|---|---|---|---|
+| **global 80th percentile, orientation bins (adopted)** | **0.910** | **0.893** (scale 1.10) | **+0.018** |
+| global 88th, orientation vs blurred silhouette | 0.750 | 0.761 | −0.011 |
+| local 75th in a band around the silhouette, bins | 0.766 | 0.793 | −0.027 |
+| global 88th, no orientation | 0.777 | 0.901 | −0.124 |
+
+Bad cases with the adopted setting:
+
+| case | aligned |
+|---|---|
+| Qwen | 0.42–0.58 |
+| 24 px shift (± clutter) | 0.79–0.82 |
+| 4° rotation | 0.85 |
+| 10 % scale | 0.89 |
+| blank backdrop | 0 |
+
+The margin is narrow, so treat 0.88–0.92 as a judgement call. A false rejection costs one extra grid (about $0.05), and the best try is still kept. Rotation is not searched; a 2° rotation scores 0.87. GPT Image 2.6 Flare, which moves the building by up to 18 px, comes out at 0.91–0.94 after alignment: correctable, not bad.
+
+**Painter path on the paid grids, offline:**
+
+| grid | as painted | aligned | verdict | largest correction |
+|---|---|---|---|---|
+| generation 0 | 0.79–0.85 | 0.91–0.96 | accepted | 11 px shift, 7 % scale (`v2-nw`) |
+| generation 5 | 0.80–0.91 | 0.91–0.97 | accepted | 11 px down, 5.5 % smaller (`v3-ne`) |
+
+**A/B bake of generation 5** (same views, MapAnything maps and atlas size; only the weighting differs):
+
+| | legacy silhouette IoU | paint registration |
+|---|---|---|
+| view weights | IoU 0.98 for all views (from the MapAnything mask), no snap | 0.42–0.73, all four views snapped (up to 11 px, scale 0.945) |
+| overlap PSNR on texels seen by ≥ 2 views, ungated / gated | 18.63 / 19.41 dB | **19.63 / 20.39 dB** |
+| RGB step across MRF seams after stitching | 0.2686 | 0.2631 |
+| MRF seam edges | 33,476 | 32,323 |
+| multi-view overlap / painted texels | 63.8 % / 82.98 % | 65.9 % / 83.16 % |
+| bake time | 26 s | 49 s (registration search, about 6 s per view) |
+
+**The eight-model bench re-scored** (4 tiles each; replaces the edge column of §14):
+
+| model | as painted | aligned (min) | accepted | legacy IoU | cost |
+|---|---|---|---|---|---|
+| google/gemini-3-pro-image | 0.984 | 0.985 (0.976) | yes | 0.919 | $0.141 |
+| google/gemini-nano-banana-2.1 | 0.974 | 0.973 (0.957) | yes | 0.794 | $0.063 |
+| bytedance-seed/seedream-5-0-pro | 0.960 | 0.984 (0.981) | yes | 0.640 | $0.090 |
+| black-forest-labs/flux-3-image-klein | 0.959 | 0.985 (0.979) | yes | 0.520 | **$0.014** |
+| black-forest-labs/flux-3-image | 0.946 | 0.965 (0.945) | yes | 0.473 | $0.048 |
+| bytedance-seed/seedream-5-5 (default) | 0.902 | 0.940 (0.927) | yes | 0.398 | $0.043 |
+| openai/gpt-image-2.6-flare | 0.785 | 0.940 (0.913) | yes | 0.833 | $0.188 |
+| qwen/qwen-image-3 | 0.456 | 0.707 (0.424) | **no** | 0.522 | $0.033 |
+
+- **Seedream 5.5, the current default, registers worst of the accepted models.** It needs the snap (0.90 → 0.94).
+- **FLUX 3 Klein matches Gemini 3 Pro after the snap** at a tenth of the price. Its bison-1 quality score was lower (3.41 vs 3.60).
+- One sample per model, one asset.
+
+Tests: `coevolution/test_paint_registration.py` (7, synthetic: a backdrop gradient the old IoU fails on, recovered shift and scale, gross misregistration, blank paint, close-ups with and without depth) pass under both Python environments.

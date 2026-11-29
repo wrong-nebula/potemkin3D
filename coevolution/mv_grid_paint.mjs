@@ -339,7 +339,7 @@ function loadOrBootstrapLandmark(assetPubDir, explicitLandmark, genIdx, views) {
   return null;
 }
 
-function freezeLandmarkBank(assetPubDir, gridOutPath, outDir, views, genIdx, meanIou, bisonSummary) {
+function freezeLandmarkBank(assetPubDir, gridOutPath, outDir, views, genIdx, meanIou, bisonSummary, reg = null) {
   const bankPath = path.join(assetPubDir, 'landmark_bank.json');
   const gridPath = path.join(assetPubDir, 'landmark_grid.png');
   const tilesDir = path.join(assetPubDir, 'landmark_tiles');
@@ -359,12 +359,14 @@ function freezeLandmarkBank(assetPubDir, gridOutPath, outDir, views, genIdx, mea
     sourceGen: genIdx,
     frozenAt: new Date().toISOString(),
     meanSilhouetteIou: +meanIou.toFixed(3),
+    meanRegistration: reg?.meanRegistration ?? null,
+    meanAlignedRegistration: reg?.meanAligned ?? null,
     bisonMeanQuality: bisonSummary?.meanQuality ?? null,
     gridFile: 'landmark_grid.png',
     tiles: Object.fromEntries(views.map((v) => [v.id, `landmark_tiles/${v.id}.png`])),
   };
   fs.writeFileSync(bankPath, JSON.stringify(bank, null, 2));
-  console.log(`  [WorldTrace-Landmark] Froze canonical scene-entry landmark (Gen ${genIdx}, IoU=${meanIou.toFixed(3)}) -> ${gridPath}`);
+  console.log(`  [WorldTrace-Landmark] Froze canonical scene-entry landmark (Gen ${genIdx}, registration ${reg?.meanRegistration ?? '-'} -> aligned ${reg?.meanAligned ?? '-'}) -> ${gridPath}`);
   return bank;
 }
 
@@ -574,6 +576,7 @@ async function main() {
   let bisonCostUsd = 0;
   let bestRankScore = -1e9;
   let bestMeanIou = -1;
+  let bestReg = null;
   let bestGridBuf = null;
   let bestIous = [];
   let bestAdmissions = [];
@@ -592,36 +595,16 @@ async function main() {
     totalCost += r.costUsd;
     usedLandmarkRef = Boolean(r.usedLandmarkRef);
 
-    // Split 2x2 grid & measure per-tile Silhouette IoU against each tile's exact geo_nrm.bin!
-    const pySplit = `
-import json, sys, numpy as np
-from PIL import Image
-im = Image.open(sys.argv[1]).convert('RGB')
-W, H = im.size
-hw, hh = W // 2, H // 2
-boxes = [(0, 0, hw, hh), (hw, 0, W, hh), (0, hh, hw, H), (hw, hh, W, H)]
-out_dir = sys.argv[2]
-views = json.loads(sys.argv[3])
-ious = []
-for v, b in zip(views, boxes):
-    tile = im.crop(b).resize((1024, 1024), Image.Resampling.LANCZOS)
-    tile.save(out_dir + '/' + v['id'] + '_try.png')
-    # Universal harness fix #5: emit lightweight 768px JPEG quadrant crop (~85 KB) for ALL sculpting models!
-    tile.resize((768, 768), Image.Resampling.LANCZOS).save(out_dir + '/' + v['id'] + '_ref768.jpg', format='JPEG', quality=88, optimize=True)
-    G = v['gbuffSize']
-    gm = np.frombuffer(open(out_dir + '/' + v['geoNrmBin'], 'rb').read(), dtype=np.float32).reshape((G, G, 4))[::-1, :, 3] > 0.5
-    arr = np.asarray(tile.resize((G, G), Image.Resampling.BILINEAR), dtype=np.float32) / 255.0
-    bg = np.median(np.concatenate([arr[:16, :16].reshape(-1, 3), arr[:16, -16:].reshape(-1, 3)]), axis=0)
-    fg = np.linalg.norm(arr - bg[None, None, :], axis=-1) > 0.055
-    ys = np.where(gm.any(axis=1))[0]
-    if len(ys):
-        fg[min(G, int(ys.max()) + 4):, :] = False
-    ious.append(round(float((gm & fg).sum()) / max(1, int((gm | fg).sum())), 3))
-print(json.dumps(ious))
-`;
-    const splitRes = execFileSync('python3', ['-c', pySplit, tmpGrid, outDir, JSON.stringify(views)], { encoding: 'utf8' });
-    const ious = JSON.parse(splitRes.trim().split('\n').pop());
+    // Split the 2x2 grid and measure how well each tile sits on its blockout silhouette (paint_registration.py:
+    // oriented-edge chamfer, robust to studio backdrops; replaces the old background-threshold silhouette IoU).
+    const splitRes = execFileSync('python3', [path.join(ROOT, 'coevolution/paint_registration.py'), 'split-grid', tmpGrid, outDir, JSON.stringify(views)], {
+      encoding: 'utf8',
+      maxBuffer: 16 * 1024 * 1024,
+    });
+    const reg = JSON.parse(splitRes.trim().split('\n').pop());
+    const ious = reg.tiles.map((t) => t.legacyIou);          // legacy, reported only
     const meanIou = ious.reduce((a, b) => a + b, 0) / ious.length;
+    const meanAligned = reg.meanAligned ?? 1.0;               // null when no tile is measurable (close-ups)
 
     // Pre-Projection View Admission Gate (`baseten/bison-1`, maxConcurrency <= 3, ~$0.00022/view)
     let admissions = [];
@@ -650,13 +633,14 @@ print(json.dumps(ious))
       console.log(`  [bison-1 View Gate try ${tryIdx + 1}] rejected=${rejectedCount}/${views.length} ($${tryBisonCost.toFixed(5)}) | ${admSummary}`);
     }
 
-    const rankScore = meanAdmissionScore + 2.2 * meanIou - 0.9 * rejectedCount;
+    const rankScore = meanAdmissionScore + 2.2 * meanAligned - 0.9 * rejectedCount - (reg.accepted ? 0 : 1.0);
     console.log(
-      `  [2x2 MV-Grid try ${tryIdx + 1}] ${((Date.now() - t0) / 1000).toFixed(1)}s ($${r.costUsd.toFixed(3)}, lmRef=${usedLandmarkRef}) | per-tile IoUs=${JSON.stringify(ious)} (mean=${meanIou.toFixed(3)})`,
+      `  [2x2 MV-Grid try ${tryIdx + 1}] ${((Date.now() - t0) / 1000).toFixed(1)}s ($${r.costUsd.toFixed(3)}, lmRef=${usedLandmarkRef}) | registration as painted ${JSON.stringify(reg.tiles.map((t) => t.score))} -> aligned ${JSON.stringify(reg.tiles.map((t) => t.aligned))} (min ${reg.minAligned}, ${reg.accepted ? 'accepted' : 'REJECTED'}; legacy IoU ${meanIou.toFixed(3)})`,
     );
     if (rankScore > bestRankScore) {
       bestRankScore = rankScore;
       bestMeanIou = meanIou;
+      bestReg = reg;
       bestGridBuf = fs.readFileSync(tmpGrid);
       bestIous = ious;
       bestAdmissions = admissions;
@@ -665,13 +649,14 @@ print(json.dumps(ious))
       }
     }
     try { fs.unlinkSync(tmpGrid); } catch {}
-    // Stop early when views pass bison admission with <=1 rejection (or IoU >= 0.78 when bison gate is off)
-    if (useBisonGate ? rejectedCount === 0 && meanAdmissionScore >= 2.8 : meanIou >= 0.78) break;
+    // Stop early when every tile registers onto the blockout and (when the gate is on) bison-1 admits all views
+    if (reg.accepted && (!useBisonGate || (rejectedCount === 0 && meanAdmissionScore >= 2.8))) break;
   }
 
   fs.writeFileSync(gridOutPath, bestGridBuf);
   for (let i = 0; i < views.length; i++) {
-    views[i].silhouetteIou = bestIous[i];
+    views[i].silhouetteIou = bestIous[i];                    // legacy (backdrop-sensitive); kept for comparison
+    views[i].registration = bestReg?.tiles?.[i] ?? null;
     if (bestAdmissions[i]) {
       views[i].bisonAdmission = bestAdmissions[i];
     }
@@ -697,7 +682,7 @@ print(json.dumps(ious))
   let frozenNow = null;
   if (useLandmark && !landmarkGridPath && (genIdx === 0 || args['freeze-landmark'])) {
     if (!bisonSummary || bisonSummary.admittedCount >= 2) {
-      frozenNow = freezeLandmarkBank(assetPubDir, gridOutPath, outDir, views, genIdx, bestMeanIou, bisonSummary);
+      frozenNow = freezeLandmarkBank(assetPubDir, gridOutPath, outDir, views, genIdx, bestMeanIou, bisonSummary, bestReg);
     }
   }
 
@@ -709,6 +694,9 @@ print(json.dumps(ious))
       painter: 'seedream-5.5-mv-2x2-grid',
       slotNames,
       meanSilhouetteIou: +bestMeanIou.toFixed(3),
+      meanRegistration: bestReg?.meanRegistration ?? null,
+      meanAlignedRegistration: bestReg?.meanAligned ?? null,
+      registrationAccepted: bestReg?.accepted ?? null,
       paintCostUsd: +totalCost.toFixed(4),
       worldtraceLandmark: {
         anchored: usedLandmarkRef,
@@ -727,6 +715,9 @@ print(json.dumps(ious))
     if (g) {
       g.mvGridPainted = `${webPrefix}/gen${genIdx}/views/mv_grid_painted.png`;
       g.meanSilhouetteIou = +bestMeanIou.toFixed(3);
+      g.meanRegistration = bestReg?.meanRegistration ?? null;
+      g.meanAlignedRegistration = bestReg?.meanAligned ?? null;
+      g.registrationAccepted = bestReg?.accepted ?? null;
       g.worldtraceLandmark = {
         anchored: usedLandmarkRef,
         sourceGen: landmarkInfo?.sourceGen ?? (frozenNow ? genIdx : null),
@@ -808,7 +799,7 @@ print(json.dumps(ious))
     }
   });
 
-  console.log(JSON.stringify({ ok: true, views: views.length, meanSilhouetteIou: +bestMeanIou.toFixed(3), paintCostUsd: +totalCost.toFixed(4) }));
+  console.log(JSON.stringify({ ok: true, views: views.length, meanRegistration: bestReg?.meanRegistration ?? null, meanAlignedRegistration: bestReg?.meanAligned ?? null, registrationAccepted: bestReg?.accepted ?? null, meanSilhouetteIou: +bestMeanIou.toFixed(3), paintCostUsd: +totalCost.toFixed(4) }));
 }
 
 main().catch((err) => {
