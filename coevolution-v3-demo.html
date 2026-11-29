@@ -30,15 +30,19 @@
       font-size: 11px; letter-spacing: 0.14em; text-transform: uppercase; color: rgba(236, 232, 224, 0.85);
       background: linear-gradient(transparent, rgba(12, 13, 16, 0.85)); }
     #code { position: absolute; inset: 0; margin: 0; padding: 46px 40px; font-family: "SF Mono", ui-monospace, Menlo, monospace;
-      font-size: 17px; line-height: 1.62; color: #d9d4ca; background: #15171b; white-space: pre; overflow: hidden; display: none; }
+      font-size: 15px; line-height: 1.62; color: #d9d4ca; background: #15171b; white-space: pre-wrap; overflow: hidden; display: none; }
     #code .add { color: #9be7b4; }
     #code .cmt { color: #8b939e; }
     #fade { position: fixed; inset: 0; background: #0f1114; z-index: 20; opacity: 1; }
+    #dim { position: fixed; inset: 0; background: #0f1114; z-index: 4; opacity: 0; pointer-events: none; }
+    #hl { position: absolute; display: none; border: 2px solid rgba(125, 211, 252, 0.95); border-radius: 4px;
+      box-shadow: 0 0 0 4000px rgba(12, 13, 16, 0.55); pointer-events: none; }
   </style>
 </head>
 <body>
   <div id="hud" class="shadowed"></div>
-  <div id="panel" class="panel"><pre id="code"></pre><div id="plabel" class="plabel"></div></div>
+  <div id="dim"></div>
+  <div id="panel" class="panel"><pre id="code"></pre><div id="hl"></div><div id="plabel" class="plabel"></div></div>
   <div id="inset"><div id="inset-label" class="plabel"></div></div>
   <div id="caption" class="shadowed"><div id="cap-kicker"></div><div id="cap-title"></div></div>
   <div id="fade"></div>
