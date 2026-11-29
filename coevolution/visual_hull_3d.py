@@ -23,6 +23,11 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import mapanything_metrics as mm  # noqa: E402  (v3; a no-op when the *_mapanything_*.npy maps are absent)
+
 
 def get_font(sz: int):
     for fp in ("/System/Library/Fonts/Helvetica.ttc", "/System/Library/Fonts/SFNS.ttf"):
@@ -39,6 +44,8 @@ def main():
     ap.add_argument("--views-dir", required=True)
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--grid", type=int, default=88)
+    ap.add_argument("--ma-conf-thr", type=float, default=0.5, help="v3: minimum multi-view confidence for a depth vote")
+    ap.add_argument("--no-mapanything", action="store_true", help="ignore MapAnything maps even when present (exact v2 silhouette carving)")
     args = ap.parse_args()
 
     views_dir = Path(args.views_dir)
@@ -77,8 +84,15 @@ def main():
             fg[min(G, int(ys_g.max()) + 3):, :] = False
 
         V = np.array(v["viewMatrix"], dtype=np.float32).reshape((4, 4), order="F")
+        # v3: per-pixel metric view depth + multi-view confidence of the painted surface
+        ma = None if args.no_mapanything else mm.load_view_maps(views_dir, v)
+        ma_depth = None
+        if ma is not None:
+            pz = ma["pts_zup"].astype(np.float32)
+            p_yup = np.stack([pz[..., 0], pz[..., 2], -pz[..., 1]], axis=-1)
+            ma_depth = -(p_yup @ V[:3, :3].T + V[:3, 3])[..., 2]
         P = np.array(v["projectionMatrix"], dtype=np.float32).reshape((4, 4), order="F")
-        view_cache.append({"v": v, "G": G, "geo_depth": geo_pos[..., 3], "gm": gm, "fg": fg, "V": V, "VP": P @ V})
+        view_cache.append({"v": v, "G": G, "geo_depth": geo_pos[..., 3], "gm": gm, "fg": fg, "V": V, "VP": P @ V, "ma_depth": ma_depth, "ma_conf": None if ma is None else ma["conf"]})
 
     # Convert Y-up bounds to Z-up bounds: (x, y, z)_zup = (x, -z, y)_yup
     zmin = np.array([bmin_y[0] - 1.3, -bmax_y[2] - 1.3, max(0.05, bmin_y[1])], dtype=np.float32)
@@ -95,6 +109,11 @@ def main():
     paint_hits = np.zeros(N ** 3, dtype=np.int16)
     obs_cnt = np.zeros(N ** 3, dtype=np.int16)
     geo_outside = np.zeros(N ** 3, dtype=bool)
+    fused = all(vc["ma_depth"] is not None for vc in view_cache)   # v3 depth-fused carving needs every view
+    ma_seen = np.zeros(N ** 3, dtype=np.int16)    # confident views whose ray reaches this voxel's pixel
+    ma_free = np.zeros(N ** 3, dtype=np.int16)    # ...that see THROUGH the voxel (painted surface is behind it)
+    vox_diag = float(np.linalg.norm((zmax - zmin) / max(1, N - 1)))
+    ma_tau = max(0.06, 0.75 * vox_diag)
 
     for vc in view_cache:
         G = vc["G"]
@@ -118,81 +137,101 @@ def main():
         g_m = vc["gm"][py, px]
         strictly_outside_geo = (~g_m) | (vox_depth < g_d - 0.14)
         geo_outside[idx] |= strictly_outside_geo
+        if fused:
+            sure = vc["ma_conf"][py, px] >= args.ma_conf_thr
+            ma_seen[idx] += sure
+            ma_free[idx] += sure & (vox_depth < vc["ma_depth"][py, px] - ma_tau)
 
     # Painted Visual Hull: seen as foreground in >= max(3, obs_cnt - 1) views (tolerant to 1 occluded/drifted view!)
     n_views = len(view_cache)
     min_req = max(2, n_views - (1 if n_views <= 4 else 2))
     in_paint_hull = (obs_cnt >= min_req) & (paint_hits >= np.maximum(min_req, obs_cnt - 1))
     excess_mask = (in_paint_hull & geo_outside).reshape((N, N, N))
+    concavity_mask = np.zeros((N, N, N), dtype=bool)
+    silhouette_only_voxels = int(excess_mask.sum())
+    if fused:
+        # Space carving with metric depth: a voxel survives only if no confident view sees through it.
+        # This removes the hollow under an awning that silhouettes alone keep solid, and it exposes
+        # recesses: voxels inside the Gen-k solid that a confident view sees through.
+        depth_solid = (ma_seen >= 1) & (ma_free == 0)
+        excess_mask = (in_paint_hull & geo_outside & depth_solid).reshape((N, N, N))
+        concavity_mask = ((obs_cnt >= min_req) & (~geo_outside) & (ma_free >= 1)).reshape((N, N, N))
 
-    # Connected components of excess 3D overhang voxels
-    visited = np.zeros_like(excess_mask)
-    clusters = []
     vox_step = (zmax - zmin) / max(1, N - 1)
     vox_vol = float(vox_step[0] * vox_step[1] * vox_step[2])
 
-    ex_coords = np.argwhere(excess_mask)
-    for start in ex_coords:
-        si, sj, sk = int(start[0]), int(start[1]), int(start[2])
-        if visited[si, sj, sk]:
-            continue
-        q = deque([(si, sj, sk)])
-        visited[si, sj, sk] = True
-        pts = []
-        while q:
-            i, j, k = q.popleft()
-            pts.append((i, j, k))
-            for di, dj, dk in ((-1,0,0),(1,0,0),(0,-1,0),(0,1,0),(0,0,-1),(0,0,1)):
-                ni, nj, nk = i + di, j + dj, k + dk
-                if 0 <= ni < N and 0 <= nj < N and 0 <= nk < N and excess_mask[ni, nj, nk] and not visited[ni, nj, nk]:
-                    visited[ni, nj, nk] = True
-                    q.append((ni, nj, nk))
-        if len(pts) >= 12:
-            clusters.append(np.array(pts, dtype=np.int32))
+    def extract_volumes(mask3d: np.ndarray, prefix: str) -> list:
+        # Connected components of excess 3D overhang voxels
+        visited = np.zeros_like(mask3d)
+        clusters = []
 
-    clusters.sort(key=lambda c: -len(c))
-    overhangs = []
-    for rank, cl in enumerate(clusters[:6], start=1):
-        w_pts = np.stack([xs[cl[:, 0]], ys[cl[:, 1]], zs[cl[:, 2]]], axis=-1)
-        lo = w_pts.min(axis=0)
-        hi = w_pts.max(axis=0)
-        ext = hi - lo
-        ctr = w_pts.mean(axis=0)
+        ex_coords = np.argwhere(mask3d)
+        for start in ex_coords:
+            si, sj, sk = int(start[0]), int(start[1]), int(start[2])
+            if visited[si, sj, sk]:
+                continue
+            q = deque([(si, sj, sk)])
+            visited[si, sj, sk] = True
+            pts = []
+            while q:
+                i, j, k = q.popleft()
+                pts.append((i, j, k))
+                for di, dj, dk in ((-1,0,0),(1,0,0),(0,-1,0),(0,1,0),(0,0,-1),(0,0,1)):
+                    ni, nj, nk = i + di, j + dj, k + dk
+                    if 0 <= ni < N and 0 <= nj < N and 0 <= nk < N and mask3d[ni, nj, nk] and not visited[ni, nj, nk]:
+                        visited[ni, nj, nk] = True
+                        q.append((ni, nj, nk))
+            if len(pts) >= 12:
+                clusters.append(np.array(pts, dtype=np.int32))
 
-        # Extract compact 2D orthographic side-profile polyline (y vs z for front/rear overhangs, else x vs z)
-        if ext[1] >= ext[0] * 0.5:
-            # Slice Y-Z profile (upper & lower hull across Y bins)
-            ybins = np.linspace(lo[1], hi[1], 7)
-            prof = []
-            for bi in range(len(ybins) - 1):
-                m = (w_pts[:, 1] >= ybins[bi]) & (w_pts[:, 1] <= ybins[bi + 1])
-                if m.any():
-                    prof.append([round(float(0.5 * (ybins[bi] + ybins[bi + 1])), 3), round(float(w_pts[m, 2].max()), 3)])
-            slope_deg = 0.0
-            if len(prof) >= 2:
-                dy = prof[-1][0] - prof[0][0]
-                dz = prof[-1][1] - prof[0][1]
-                slope_deg = round(abs(math.degrees(math.atan2(dz, max(1e-4, abs(dy))))), 1)
-        else:
-            xbins = np.linspace(lo[0], hi[0], 7)
-            prof = []
-            for bi in range(len(xbins) - 1):
-                m = (w_pts[:, 0] >= xbins[bi]) & (w_pts[:, 0] <= xbins[bi + 1])
-                if m.any():
-                    prof.append([round(float(0.5 * (xbins[bi] + xbins[bi + 1])), 3), round(float(w_pts[m, 2].max()), 3)])
-            slope_deg = 0.0
+        clusters.sort(key=lambda c: -len(c))
+        vols = []
+        for rank, cl in enumerate(clusters[:6], start=1):
+            w_pts = np.stack([xs[cl[:, 0]], ys[cl[:, 1]], zs[cl[:, 2]]], axis=-1)
+            lo = w_pts.min(axis=0)
+            hi = w_pts.max(axis=0)
+            ext = hi - lo
+            ctr = w_pts.mean(axis=0)
 
-        overhangs.append({
-            "id": f"VH{rank:02d}",
-            "voxels": int(len(cl)),
-            "volumeM3": round(len(cl) * vox_vol, 3),
-            "bbox_min_zup": [round(float(x), 3) for x in lo],
-            "bbox_max_zup": [round(float(x), 3) for x in hi],
-            "center_zup": [round(float(x), 3) for x in ctr],
-            "extent_m": [round(float(x), 3) for x in ext],
-            "estimatedSlopeDeg": slope_deg,
-            "profile_2d": prof,
-        })
+            # Extract compact 2D orthographic side-profile polyline (y vs z for front/rear vols, else x vs z)
+            if ext[1] >= ext[0] * 0.5:
+                # Slice Y-Z profile (upper & lower hull across Y bins)
+                ybins = np.linspace(lo[1], hi[1], 7)
+                prof = []
+                for bi in range(len(ybins) - 1):
+                    m = (w_pts[:, 1] >= ybins[bi]) & (w_pts[:, 1] <= ybins[bi + 1])
+                    if m.any():
+                        prof.append([round(float(0.5 * (ybins[bi] + ybins[bi + 1])), 3), round(float(w_pts[m, 2].max()), 3)])
+                slope_deg = 0.0
+                if len(prof) >= 2:
+                    dy = prof[-1][0] - prof[0][0]
+                    dz = prof[-1][1] - prof[0][1]
+                    slope_deg = round(abs(math.degrees(math.atan2(dz, max(1e-4, abs(dy))))), 1)
+            else:
+                xbins = np.linspace(lo[0], hi[0], 7)
+                prof = []
+                for bi in range(len(xbins) - 1):
+                    m = (w_pts[:, 0] >= xbins[bi]) & (w_pts[:, 0] <= xbins[bi + 1])
+                    if m.any():
+                        prof.append([round(float(0.5 * (xbins[bi] + xbins[bi + 1])), 3), round(float(w_pts[m, 2].max()), 3)])
+                slope_deg = 0.0
+
+            vols.append({
+                "id": f"{prefix}{rank:02d}",
+                "voxels": int(len(cl)),
+                "volumeM3": round(len(cl) * vox_vol, 3),
+                "bbox_min_zup": [round(float(x), 3) for x in lo],
+                "bbox_max_zup": [round(float(x), 3) for x in hi],
+                "center_zup": [round(float(x), 3) for x in ctr],
+                "extent_m": [round(float(x), 3) for x in ext],
+                "estimatedSlopeDeg": slope_deg,
+                "profile_2d": prof,
+            })
+
+        return vols
+
+    overhangs = extract_volumes(excess_mask, "VH")
+    concavities = extract_volumes(concavity_mask, "VC") if fused else []
 
     # Render crisp 3-orthographic projection sheet (Front X-Z, Side Y-Z, Plan X-Y) of Existing Geometry (grey) + Carved Overhang Hull (cyan)!
     geo_only = (in_paint_hull & (~geo_outside)).reshape((N, N, N))
@@ -204,13 +243,14 @@ def main():
     dr.text((12, 10), f"3D VISUAL-HULL CARVING ({N}^3 voxels) · Grey = Gen-k Geometry · Cyan = Carved Painted Overhangs ({len(overhangs)} volumes)", fill=(238, 242, 248), font=fh)
 
     projections = [
-        ("Front Ortho (X-Z)", geo_only.any(axis=1).T[::-1], excess_mask.any(axis=1).T[::-1]),
-        ("Side Ortho (Y-Z)", geo_only.any(axis=0).T[::-1], excess_mask.any(axis=0).T[::-1]),
-        ("Plan Ortho (X-Y)", geo_only.any(axis=2).T[::-1], excess_mask.any(axis=2).T[::-1]),
+        ("Front Ortho (X-Z)", geo_only.any(axis=1).T[::-1], excess_mask.any(axis=1).T[::-1], concavity_mask.any(axis=1).T[::-1]),
+        ("Side Ortho (Y-Z)", geo_only.any(axis=0).T[::-1], excess_mask.any(axis=0).T[::-1], concavity_mask.any(axis=0).T[::-1]),
+        ("Plan Ortho (X-Y)", geo_only.any(axis=2).T[::-1], excess_mask.any(axis=2).T[::-1], concavity_mask.any(axis=2).T[::-1]),
     ]
-    for pi, (lbl, g2d, e2d) in enumerate(projections):
+    for pi, (lbl, g2d, e2d, c2d) in enumerate(projections):
         rgb = np.full((N, N, 3), 24, dtype=np.uint8)
         rgb[g2d] = np.array([115, 122, 134], dtype=np.uint8)
+        rgb[c2d] = np.array([217, 70, 239], dtype=np.uint8)   # v3 recesses (magenta)
         rgb[e2d] = np.array([34, 211, 238], dtype=np.uint8)
         im = Image.fromarray(rgb).resize((S, S), Image.Resampling.NEAREST)
         ox = 8 + pi * (S + 8)
@@ -223,6 +263,14 @@ def main():
         "voxelStepM": [round(float(x), 3) for x in vox_step],
         "totalOverhangVoxels": int(excess_mask.sum()),
         "overhangs": overhangs,
+        **({
+            "source": "mapanything-depth-fused",
+            "concavities": concavities,
+            "totalConcavityVoxels": int(concavity_mask.sum()),
+            "silhouetteOnlyOverhangVoxels": silhouette_only_voxels,
+            "depthToleranceM": round(ma_tau, 3),
+            "minResolvableRecessM": round(ma_tau, 3),
+        } if fused else {}),
         "sheet": "visual_hull_sheet.png",
     }
     (out_dir / "visual_hull.json").write_text(json.dumps(out_json, indent=2))

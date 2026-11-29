@@ -28,6 +28,9 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import mapanything_metrics as mm  # noqa: E402  (v3; a no-op when the *_mapanything_*.npy maps are absent)
+
 
 def yup_to_zup(p: np.ndarray) -> np.ndarray:
     # Three.js Y-up (x, y, z) -> procgen Z-up (x, -z, y)
@@ -133,6 +136,9 @@ def main():
         action="store_true",
         help="Run calibrated baseten/bison-1 proposal triage to separate real architectural features from flat texture/lighting artifacts",
     )
+    ap.add_argument("--ma-conf-thr", type=float, default=0.5, help="v3: minimum multi-view confidence for a proposal pixel")
+    ap.add_argument("--ma-delta-min-mm", type=float, default=8.0, help="v3: metric displacement that makes a pixel a proposal candidate")
+    ap.add_argument("--no-mapanything", action="store_true", help="ignore MapAnything maps even when present (exact v2 behaviour)")
     args = ap.parse_args()
 
     views_dir = Path(args.views_dir)
@@ -146,6 +152,10 @@ def main():
     all_nrm_zup = []
     all_res_deg = []
     all_is_overhang = []
+    ma_views: dict[int, dict] = {}   # v3 per-view MapAnything maps (empty => v2 behaviour)
+    ma_candidates = 0
+    ma_suppressed = 0
+    ground_z = 1e9
     all_view_idx = []
     all_uv = []  # normalized [u, v] in [0, 1]
 
@@ -157,6 +167,8 @@ def main():
         geo_pos = load_gbuff(views_dir / v["geoPosBin"], G)
         geo_nrm = load_gbuff(views_dir / v["geoNrmBin"], G)
         geo_mask = geo_nrm[..., 3] > 0.5
+        if geo_mask.any():
+            ground_z = min(ground_z, float(geo_pos[..., 1][geo_mask].min()))
 
         # Transform world normal into camera space using viewMatrix (column-major from Three.js)
         V = np.array(v["viewMatrix"], dtype=np.float32).reshape((4, 4), order="F")
@@ -218,6 +230,18 @@ def main():
 
         overhang_mask = (~geo_mask) & near_bldg & above_floor & moge_valid & (bg_dist > 28.0)
 
+        # v3: multi-view hallucination suppression + metric candidates
+        ma = None if args.no_mapanything else mm.load_view_maps(views_dir, v)
+        metric_cand = np.zeros((G, G), dtype=bool)
+        if ma is not None:
+            ma_views[vi] = ma
+            overhang_mask, n_before, n_supp = mm.gate_candidates(overhang_mask, ma["conf"], args.ma_conf_thr)
+            ma_candidates += n_before
+            ma_suppressed += n_supp
+            # only displacement that clears this run's measured noise floor may nominate a pixel
+            cand_mm = max(args.ma_delta_min_mm, mm.resolvable_threshold_mm(ma.get("noise_floor_mm")) if ma.get("noise_floor_mm") is not None else args.ma_delta_min_mm)
+            metric_cand = valid_interior & (ma["conf"] >= args.ma_conf_thr) & (np.abs(ma["delta"]) * 1000.0 >= cand_mm)
+
         # Compute summary metrics on valid interior pixels
         interior_vals = res_deg[valid_interior]
         mean_deg = float(np.mean(interior_vals)) if len(interior_vals) else 0.0
@@ -267,7 +291,13 @@ def main():
         # Use sharp >= 34 deg threshold for discrete structural elements (Tier 2), plus moderate 14..30 deg
         # band for shallow surface relief (Tier 1: ashlar courses, masonry joints, flat plaques)!
         stride = 2
-        ys, xs = np.where(valid_interior[::stride, ::stride] & (res_deg[::stride, ::stride] >= 34.0))
+        collect = valid_interior & (res_deg >= 34.0)
+        if ma is not None:
+            collect, n_before, n_supp = mm.gate_candidates(collect, ma["conf"], args.ma_conf_thr)
+            ma_candidates += n_before
+            ma_suppressed += n_supp
+            collect |= metric_cand   # flat-faced offsets have no normal residual; metric depth finds them
+        ys, xs = np.where(collect[::stride, ::stride])
         ys = ys * stride
         xs = xs * stride
         if len(ys):
@@ -319,6 +349,8 @@ def main():
                 snap_pos = snap_pos + px_dx[:, None] * cam_right[None, :] + px_dy[:, None] * cam_up[None, :]
 
                 pts_z = yup_to_zup(snap_pos)
+                if ma is not None:   # v3: the triangulated metric position, not a snap to the silhouette edge
+                    pts_z = ma["pts_zup"][oys, oxs].astype(pts_z.dtype)
                 nrm_z = yup_to_zup(snap_nrm)
                 all_pts_zup.append(pts_z)
                 all_nrm_zup.append(nrm_z)
@@ -549,6 +581,14 @@ def main():
             bmin_y = [bmin_z[0], bmin_z[2], -bmax_z[1]]
             bmax_y = [bmax_z[0], bmax_z[2], -bmin_z[1]]
 
+            # v3: route strictly by measured metric displacement; the normal residual only confirms
+            metric_specs, tier_v2 = None, tier
+            if best_vi in ma_views:
+                metric_specs = mm.proposal_metric_specs(ma_views[best_vi], [u0, v0, u1, v1], nrm_z, ground_z, args.ma_conf_thr)
+                if metric_specs and metric_specs.get("measured") and metric_specs.get("tier"):
+                    tier = metric_specs["tier"]
+                    routing = mm.routing_text(tier)
+
             proposals.append({
                 "id": pid,
                 "zone": zone_label,
@@ -573,6 +613,15 @@ def main():
                 "crop": crop_name,
                 "point_count": int(len(c_idx)),
             })
+            if best_vi in ma_views:
+                proposals[-1]["metricSpecs"] = metric_specs
+                proposals[-1]["routingEvidence"] = {
+                    "basis": ("metric-delta" if metric_specs and metric_specs.get("measured") and metric_specs.get("tier")
+                              else "normal-residual (metric displacement inside the noise band)" if metric_specs and metric_specs.get("measured")
+                              else "normal-residual (no multi-view-confirmed metric depth)"),
+                    "tierFromNormalResidual": tier_v2,
+                    "normalResidualAgrees": tier_v2 == tier,
+                }
 
     # Optional calibrated `baseten/bison-1` proposal triage (maxConcurrency <= 3)
     # Separates real missing architectural elements from flat paint mottling / cast-shadow lighting artifacts.
@@ -667,6 +716,15 @@ def main():
         "overhangPct": round(avg_ov, 2),
         "tier1Count": sum(1 for p in proposals if p["tier"] == "TIER_1_SHALLOW_RELIEF"),
         "tier2Count": sum(1 for p in proposals if p["tier"] == "TIER_2_STRUCTURAL_ORNAMENT"),
+        **({
+            "depthBackend": "mapanything",
+            "suppressedHallucinationPct": round(100.0 * ma_suppressed / max(1, ma_candidates), 2),
+            "structThresholdMm": mm.STRUCT_THRESHOLD_MM,
+            "metricNoiseFloorMm": next(iter(ma_views.values())).get("noise_floor_mm"),
+            "resolvableThresholdMm": round(mm.resolvable_threshold_mm(next(iter(ma_views.values())).get("noise_floor_mm")), 1),
+            "metricRoutedCount": sum(1 for p in proposals if (p.get("routingEvidence") or {}).get("basis") == "metric-delta"),
+            "maConfThr": args.ma_conf_thr,
+        } if ma_views else {}),
         "bisonTriageEnabled": bool(args.bison_triage),
         "bisonRejectedCount": len(rejected_proposals),
         "bisonTriageCostUsd": round(bison_triage_cost, 6),
