@@ -27,6 +27,7 @@ from PIL import Image
 
 from bake_generation import parse_glb, rasterize_atlas_gbuff, dilate_atlas, eval_0x8007_relief, write_projected_glb
 import mapanything_metrics as mm  # v3; a no-op when the *_mapanything_*.npy maps are absent
+import paint_registration as preg  # paint-to-blockout registration (replaces the silhouette-IoU weighting)
 
 
 def masked_box_blur(val: np.ndarray, w: np.ndarray, radius: int, passes: int = 2) -> np.ndarray:
@@ -436,6 +437,7 @@ def main():
     ap.add_argument("--atlas", type=int, default=2048)
     ap.add_argument("--bison-gate", action="store_true", help="Run on-the-fly baseten/bison-1 admission gate if views.json lacks bisonAdmission")
     ap.add_argument("--no-field-fusion", action="store_true", help="Disable WorldTrace Field+Landmark fusion (pure MRF Landmark ablation)")
+    ap.add_argument("--legacy-silhouette", action="store_true", help="old weighting and bbox snap from the backdrop-threshold silhouette IoU (A/B only)")
     ap.add_argument("--no-mapanything", action="store_true", help="ignore MapAnything maps even when present (exact v2 bake)")
     ap.add_argument("--ma-conf-floor", type=float, default=0.03, help="v3: weight multiplier kept for unconfirmed pixels so texels only they see still get paint")
     ap.add_argument("--micro-grain-mm", type=float, default=0.8, help="v3: peak luminance micro-grain folded into the metric height")
@@ -495,6 +497,7 @@ def main():
     ov_shape = (args.atlas // step, args.atlas // step)
     ov = {k: [np.zeros(ov_shape, np.float64), np.zeros(ov_shape + (3,), np.float64), np.zeros(ov_shape + (3,), np.float64), np.zeros(ov_shape, np.int16)] for k in ("raw", "gated")}
     view_ious = []
+    view_regs = []
     view_admitted = []
     admitted_ids = []
     rejected_ids = []
@@ -546,22 +549,31 @@ def main():
         view_ious.append(round(sil_iou, 3))
         bg_col = sky_col
 
-        # Bounded Silhouette-BBox Shift/Scale registration (snaps <= 6% drift dead-center!)
-        u_scale, v_scale, u_shift, v_shift = 1.0, 1.0, 0.0, 0.0
-        gy_i, gx_i = np.where(geo_mask_v)
-        fy_i, fx_i = np.where(fg_g)
-        if len(gx_i) > 100 and len(fx_i) > 100 and sil_iou >= 0.65:
-            gx0, gx1, gy0, gy1 = float(gx_i.min()), float(gx_i.max()), float(gy_i.min()), float(gy_i.max())
-            fx0, fx1, fy0, fy1 = float(fx_i.min()), float(fx_i.max()), float(fy_i.min()), float(fy_i.max())
-            sx = np.clip((fx1 - fx0) / max(1.0, gx1 - gx0), 0.93, 1.07)
-            sy = np.clip((fy1 - fy0) / max(1.0, gy1 - gy0), 0.93, 1.07)
-            gcx, gcy = 0.5 * (gx0 + gx1) / G, 0.5 * (gy0 + gy1) / G
-            fcx, fcy = 0.5 * (fx0 + fx1) / G, 0.5 * (fy0 + fy1) / G
-            if abs(fcx - gcx) < 0.06 and abs(fcy - gcy) < 0.06:
-                u_scale, v_scale = float(sx), float(sy)
-                u_shift, v_shift = float(fcx - gcx * sx), float(fcy - gcy * sy)
+        if args.legacy_silhouette:
+            # Bounded Silhouette-BBox Shift/Scale registration (snaps <= 6% drift dead-center!)
+            u_scale, v_scale, u_shift, v_shift = 1.0, 1.0, 0.0, 0.0
+            gy_i, gx_i = np.where(geo_mask_v)
+            fy_i, fx_i = np.where(fg_g)
+            if len(gx_i) > 100 and len(fx_i) > 100 and sil_iou >= 0.65:
+                gx0, gx1, gy0, gy1 = float(gx_i.min()), float(gx_i.max()), float(gy_i.min()), float(gy_i.max())
+                fx0, fx1, fy0, fy1 = float(fx_i.min()), float(fx_i.max()), float(fy_i.min()), float(fy_i.max())
+                sx = np.clip((fx1 - fx0) / max(1.0, gx1 - gx0), 0.93, 1.07)
+                sy = np.clip((fy1 - fy0) / max(1.0, gy1 - gy0), 0.93, 1.07)
+                gcx, gcy = 0.5 * (gx0 + gx1) / G, 0.5 * (gy0 + gy1) / G
+                fcx, fcy = 0.5 * (fx0 + fx1) / G, 0.5 * (fy0 + fy1) / G
+                if abs(fcx - gcx) < 0.06 and abs(fcy - gcy) < 0.06:
+                    u_scale, v_scale = float(sx), float(sy)
+                    u_shift, v_shift = float(fcx - gcx * sx), float(fcy - gcy * sy)
 
-        view_conf = ((sil_iou ** 5) if sil_iou >= 0.68 else (0.02 * (sil_iou ** 3))) * bison_w_mul
+            view_conf = ((sil_iou ** 5) if sil_iou >= 0.68 else (0.02 * (sil_iou ** 3))) * bison_w_mul
+            view_regs.append(None)
+        else:
+            # Paint-to-blockout registration: oriented-edge chamfer against the silhouette, plus the small
+            # shift/scale that best aligns them. The alignment becomes the snap; the aligned score the weight.
+            reg = preg.score_image(im, geo_mask_v, geo_pos_v[..., 3].astype(np.float64))
+            u_scale, u_shift, v_scale, v_shift, snapped = preg.snap(reg, G)
+            view_conf = preg.view_weight(reg) * bison_w_mul
+            view_regs.append({k: reg.get(k) for k in ("measurable", "score", "aligned", "dx", "dy", "s")} | {"snapped": snapped, "weight": round(view_conf, 4)})
 
         clip = wp_h @ VP.T
         w_clip = clip[:, 3]
@@ -892,6 +904,8 @@ def main():
         "glassTriangles": len(glass_tris),
         "paintedPct": round(painted_pct, 2),
         "viewSilhouetteIous": view_ious,
+        "viewWeighting": "legacy-silhouette-iou" if args.legacy_silhouette else "paint-registration",
+        "viewRegistration": view_regs,
         "admittedViews": admitted_ids,
         "rejectedViews": rejected_ids,
         "mrfSeamEdges": seam_edges,
