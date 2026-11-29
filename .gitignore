@@ -61,3 +61,4 @@ public/interior-test/
 
 # Co-Evolution v3 MapAnything environment (coevolution/setup_mapanything_env.sh)
 .venv-mapanything/
+.venv-mapanything-torchnext/

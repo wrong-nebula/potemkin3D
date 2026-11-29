@@ -14,6 +14,8 @@
  *                            with exact ground-truth 3D (used by the v3 A/B benchmark).
  *   --out-dir <views dir>    e.g. public/coevolution-v3-fixture/chapel/gen0/views
  *   --rig chapel|watermill   camera rig (same numbers as MV_RIGS in mv_grid_paint.mjs)
+ *   --rig-json <file>        or any rig: [{ id, label, pos:[x,y,z], target:[x,y,z], fov }] in Three.js Y-up metres
+ *                            (e.g. the close-range per-proposal rigs written by make_closeup_rigs.py)
  *
  * Writes `views.json` with the mv_grid_paint schema (`painter: "offline-capture"`, `paintCostUsd: 0`).
  * The `painted` tile (`<id>_klein.png`) is NOT written here.
@@ -95,9 +97,9 @@ async function main() {
     console.error('usage: capture_views_offline.mjs --glb <blockout.glb> --out-dir <views dir> [--target-glb <later.glb>] [--rig chapel]');
     process.exit(2);
   }
-  const rigName = args.rig || 'chapel';
-  const rig = RIGS[rigName];
-  if (!rig) throw new Error(`unknown rig ${rigName} (have: ${Object.keys(RIGS).join(', ')})`);
+  const rigName = args['rig-json'] ? path.basename(String(args['rig-json']), '.json') : args.rig || 'chapel';
+  const rig = args['rig-json'] ? JSON.parse(fs.readFileSync(path.resolve(String(args['rig-json'])), 'utf8')) : RIGS[rigName];
+  if (!Array.isArray(rig) || !rig.length) throw new Error(`unknown or empty rig ${rigName} (built-in: ${Object.keys(RIGS).join(', ')})`);
   const outDir = path.resolve(args['out-dir']);
   fs.mkdirSync(outDir, { recursive: true });
 
