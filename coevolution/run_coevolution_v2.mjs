@@ -20,8 +20,9 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const COEVO = path.join(ROOT, 'coevolution');
-const WEB_PREFIX = '/coevolution-chapel-v2';
-const PUB = path.join(ROOT, 'public/coevolution-chapel-v2');
+// `COEVO_WEB_PREFIX` lets the v3 entrypoint publish beside (not over) an existing v2 run.
+const WEB_PREFIX = process.env.COEVO_WEB_PREFIX || '/coevolution-chapel-v2';
+const PUB = path.join(ROOT, 'public', WEB_PREFIX.replace(/^\/+/, ''));
 const STATE_PATH = path.join(PUB, 'state.json');
 const PGM_BIN = '/Users/samuelzeller/conductor/procedural kit/procedural-modeling-cpp-9e41e9/procgen/build-release/pgm';
 const MJ_AUDIT = '/Users/samuelzeller/conductor/procedural kit/model-bench/harness/mujoco_audit.py';
@@ -29,6 +30,33 @@ const BELL_TEST = path.join(COEVO, 'mujoco_bell_test.py');
 const MPS_PYTHON = '/Users/samuelzeller/conductor/procedural kit/model-bench/.venv-style/bin/python';
 const DOC_REL = 'workspace_chapel/recipes/site/coevolution/grisons-chapel.json';
 const DOC_PATH = path.join(COEVO, DOC_REL);
+
+// Optional `--depth-backend depthpro2|depthanything|mapanything`. Omitted => exactly the v2 behaviour.
+const DEPTH_BACKEND = (() => {
+  const i = process.argv.indexOf('--depth-backend');
+  return i > 0 ? process.argv[i + 1] : null;
+})();
+const DEPTH_ARGS = DEPTH_BACKEND ? ['--depth-backend', DEPTH_BACKEND] : [];
+const IS_V3 = DEPTH_BACKEND === 'mapanything';
+const MAPANYTHING_PYTHON = process.env.MAPANYTHING_PYTHON || path.join(ROOT, '.venv-mapanything/bin/python');
+const GUIDES_PY = IS_V3 ? MAPANYTHING_PYTHON : MPS_PYTHON;
+const GUIDES_SCRIPT = IS_V3 ? 'local_mapanything.py' : 'local_neural_depth.py';
+
+/** v3: copy MapAnything proposal metrics into the Observatory state (no-op on v2 runs). */
+function recordV3ProposalMetrics(genIdx, propsDir) {
+  if (!IS_V3) return;
+  try {
+    const pj = JSON.parse(fs.readFileSync(path.join(propsDir, 'proposals.json'), 'utf8'));
+    updateState((st) => {
+      st.pipelineVersion = 'coevolution-v3-mapanything';
+      const g = st.generations[genIdx];
+      if (!g) return;
+      g.suppressedHallucinationPct = pj.suppressedHallucinationPct ?? null;
+      g.metricProposals = (pj.proposals || []).map((p) => ({ id: p.id, tier: p.tier, zone: p.zone, metricSpecs: p.metricSpecs || null }));
+      g.metricGuideSheet = pj.sheets?.elementGuides ? `${WEB_PREFIX}/gen${genIdx}/proposals/${pj.sheets.elementGuides}` : null;
+    });
+  } catch {}
+}
 
 function runCmd(cmd, args, label) {
   console.log(`\n▶ ${label}`);
@@ -172,6 +200,13 @@ async function main() {
       agentSummary: '',
     })),
   };
+  if (IS_V3) {
+    initState.title = 'Co-Evolution v3 (MapAnything multi-view metric) · Grisons Swiss Alpine Chapel';
+    initState.subject = 'Grisons Alpine Chapel · 2×2 MV-Grid + MapAnything metric depth/confidence + depth-fused hull + Metric POM bake';
+    initState.normalModel = 'MapAnything (facebook/map-anything-apache) · multi-view metric depth ($0)';
+    initState.pipelineVersion = 'coevolution-v3-mapanything';
+    initState.depthBackend = 'mapanything';
+  }
   fs.writeFileSync(STATE_PATH, JSON.stringify(initState, null, 2));
 
   // =========================================================================
@@ -202,6 +237,7 @@ async function main() {
       '--web-prefix', WEB_PREFIX,
       '--gen', '0',
       '--state', STATE_PATH,
+      ...DEPTH_ARGS,
     ],
     'Gen 0 · Upgrades #1/#3/#6: Semantic-Crease 2×2 MV-Grid (Seedream 5.5) + Apple MPS Neural Depth',
   );
@@ -219,11 +255,12 @@ async function main() {
   );
 
   await runCmd(
-    MPS_PYTHON,
-    [path.join(COEVO, 'local_neural_depth.py'), '--mode', 'guides', '--views-dir', gen0Views, '--proposals-dir', gen0Props, '--max-guides', '5'],
+    GUIDES_PY,
+    [path.join(COEVO, GUIDES_SCRIPT), '--mode', 'guides', '--views-dir', gen0Views, '--proposals-dir', gen0Props, '--max-guides', '5'],
     'Gen 0 · Upgrade #6: Apple Silicon MPS Zoomed Element Depth + Normal Sculpting Guides ($0)',
   );
 
+  recordV3ProposalMetrics(0, gen0Props);
   const g0PropJson = JSON.parse(fs.readFileSync(path.join(gen0Props, 'proposals.json'), 'utf8'));
   const g0BakeOut = await runCmd(
     'python3',
@@ -367,6 +404,7 @@ async function main() {
         '--web-prefix', WEB_PREFIX,
         '--gen', String(gen),
         '--state', STATE_PATH,
+        ...DEPTH_ARGS,
       ],
       `Gen ${gen} · Upgrades #1/#3/#6: 2×2 Synchronized Seedream 5.5 Grid + Apple MPS Neural Depth`,
     );
@@ -385,12 +423,13 @@ async function main() {
 
     if (gen < totalGens) {
       await runCmd(
-        MPS_PYTHON,
-        [path.join(COEVO, 'local_neural_depth.py'), '--mode', 'guides', '--views-dir', gViews, '--proposals-dir', gProps, '--max-guides', '4'],
+        GUIDES_PY,
+        [path.join(COEVO, GUIDES_SCRIPT), '--mode', 'guides', '--views-dir', gViews, '--proposals-dir', gProps, '--max-guides', '4'],
         `Gen ${gen} · MPS Neural Zoomed Element Guides ($0)`,
       );
     }
 
+    recordV3ProposalMetrics(gen, gProps);
     const gPropJson = JSON.parse(fs.readFileSync(path.join(gProps, 'proposals.json'), 'utf8'));
     const gBakeOut = await runCmd(
       'python3',

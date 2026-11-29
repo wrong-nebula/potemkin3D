@@ -85,6 +85,20 @@ interface GenState {
   mvGridInput?: string;
   mvGridPainted?: string;
   meanSilhouetteIou?: number;
+  /** Co-Evolution v3: present when the depth backend is MapAnything. */
+  depthBackend?: string;
+  suppressedHallucinationPct?: number | null;
+  mapanything?: {
+    conditioning: string;
+    device: string;
+    precision: string;
+    runtimeS: number;
+    peakRamMb: number;
+    interiorMaeMm: number | null;
+    multiviewReprojErrMm: number | null;
+    overhangPxPct: number;
+    deltaHeatmaps?: string[];
+  };
   proposals: Proposal[];
   residualVsGen0Paint: null | {
     meanResidualDeg: number;
@@ -785,6 +799,7 @@ async function renderSidebar() {
             <span>Overhang: <b>${ps.overhangPct}%</b></span>
           </div>
           ${g.mvGridPainted ? `<div class="sub-note" style="margin-top:6px;font-weight:600;color:#22d3ee">2×2 Synchronized Multi-View Turnaround (Shared Attention${g.meanSilhouetteIou ? ` · Mean IoU ${g.meanSilhouetteIou}` : ''})</div><img class="prop-img" style="margin-top:4px" src="${g.mvGridPainted}?t=${encodeURIComponent(state.updatedAt)}" onclick="openZoom(this.src)" />` : ''}
+          ${g.mapanything ? `<div class="sub-note" style="margin-top:8px;font-weight:600;color:#a78bfa">MapAnything multi-view metric depth (${g.mapanything.conditioning} · ${g.mapanything.device}/${g.mapanything.precision} · ${g.mapanything.runtimeS}s · ${Math.round(g.mapanything.peakRamMb)} MB)</div><div class="sub-note">Held-out interior MAE <b>${g.mapanything.interiorMaeMm ?? '–'} mm</b> · cross-view <b>${g.mapanything.multiviewReprojErrMm ?? '–'} mm</b> · overhang <b>${g.mapanything.overhangPxPct}%</b>${g.suppressedHallucinationPct != null ? ` · suppressed single-view candidates <b>${g.suppressedHallucinationPct}%</b>` : ''}</div>${(g.mapanything.deltaHeatmaps || []).slice(0, 4).map((u) => `<img class="prop-img" style="margin-top:4px;width:24%;display:inline-block" src="${u}?t=${encodeURIComponent(state?.updatedAt ?? '')}" onclick="openZoom(this.src)" />`).join('')}` : ''}
           ${ps.proposalsSheet ? `<div class="sub-note" style="margin-top:8px;font-weight:600;color:#eef0f5">Discovered 3D Proposals (Apple Silicon MPS Neural Depth/Normals)</div><img class="prop-img" style="margin-top:4px" src="${ps.proposalsSheet}?t=${encodeURIComponent(state.updatedAt)}" onclick="openZoom(this.src)" />` : ''}
           ${ps.visualHullSheet ? `<div class="sub-note" style="margin-top:8px;font-weight:600;color:#22d3ee">3D Visual-Hull Carved Overhangs (88³ Voxels)</div><img class="prop-img" style="margin-top:4px" src="${ps.visualHullSheet}?t=${encodeURIComponent(state.updatedAt)}" onclick="openZoom(this.src)" />` : ''}
           ${ps.elementGuidesSheet ? `<div class="sub-note" style="margin-top:8px;font-weight:600;color:#eef0f5">MPS Neural Zoomed Element Sculpting Guides</div><img class="prop-img" style="margin-top:4px" src="${ps.elementGuidesSheet}?t=${encodeURIComponent(state.updatedAt)}" onclick="openZoom(this.src)" />` : ''}

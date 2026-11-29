@@ -439,6 +439,25 @@ def main():
             "mean_residual_deg": p["mean_residual_deg"],
             "overhang_ratio": p["overhang_ratio"],
         })
+        # v3: exact multi-view metric measurements (absent on v2 runs)
+        ms = p.get("metricSpecs")
+        if ms is not None:
+            keys = ("protrusion_m", "recess_m", "width_m", "depth_m", "height_m", "z_base_m", "z_top_m", "clearance_above_ground_m",
+                    "slope_deg", "multiview_conf", "p90_abs_delta_mm", "is_protrusion", "is_recess")
+            proposals_brief[-1]["metricSpecs"] = {k: ms.get(k) for k in keys} if ms.get("measured") else {"measured": False, "multiview_conf": ms.get("multiview_conf")}
+
+    metric_note = ""
+    if any("metricSpecs" in b for b in proposals_brief):
+        metric_note = (
+            "### Metric specs (MapAnything multi-view metric depth, metres, procgen Z-up)\n"
+            "Each proposal's `metricSpecs` was MEASURED in 3D across the calibrated views, not estimated from one image. "
+            "Derive your `g.let(...)` datums directly from those numbers: `protrusion_m` / `recess_m` (distance along the wall normal), "
+            "`width_m`, `height_m`, `z_base_m` (elevation of the underside), `clearance_above_ground_m`, and `slope_deg` for roof / bracket pitch. "
+            "Example: `g.let('porch_proj', 0.62)`, `g.let('porch_w', 1.84)`, `g.let('porch_z', 2.31)`.\n"
+            "TIER_2 proposals (|p90 delta| > 15 mm) must become real parametric kitlib CAD geometry at those dimensions (never displaced vertices). "
+            "TIER_1 proposals (<= 15 mm) stay 0x8007 SDF details; the baker also folds their relief into the Metric POM height map. "
+            "A proposal with `measured: false` or `multiview_conf` < 0.5 is unconfirmed single-view paint: do not build geometry for it.\n\n"
+        )
 
     def bump_state(fn):
         if not state_path.exists():
@@ -467,6 +486,7 @@ def main():
                 f"(High-residual >25°: **{prop_data['highResidualPct']}%**, Silhouette overhang: **{prop_data['overhangPct']}%**).\n\n"
                 f"### Discovered 3D Design Proposals (exact `procgen` Z-up coordinates)\n"
                 f"```json\n{json.dumps(proposals_brief, indent=2)}\n```\n\n"
+                f"{metric_note}"
                 f"{args.focus_note}\n\n"
                 f"### Visual Evidence Attached\n"
                 f"1. `proposals_sheet.png`: All 6 FLUX 3 Klein painted views with numbered 3D proposal boxes (Cyan = Tier 2 3D Geometry, Amber = Tier 1 0x8007 Relief).\n"

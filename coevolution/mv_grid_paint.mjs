@@ -26,6 +26,9 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const OPENROUTER_IMG_ENDPOINT = 'https://openrouter.ai/api/v1/images';
 const SEEDREAM_MODEL = 'bytedance-seed/seedream-5-5';
 const MPS_PYTHON = '/Users/samuelzeller/conductor/procedural kit/model-bench/.venv-style/bin/python';
+// Co-Evolution v3: dedicated MapAnything environment (coevolution/setup_mapanything_env.sh)
+const MAPANYTHING_PYTHON = process.env.MAPANYTHING_PYTHON || path.join(ROOT, '.venv-mapanything/bin/python');
+const DEPTH_BACKENDS = ['depthpro2', 'depthanything', 'mapanything'];
 
 // Balanced 4-corner 360° 3/4 turnaround rig for Grisons Alpine Chapel (every corner sees 2 walls + roof + campanile!)
 export const MV_RIGS = {
@@ -725,13 +728,49 @@ print(json.dumps(ious))
     st.activeStage = `Gen ${genIdx}: Running Apple Silicon MPS DepthPro2-S Neural Depth + Analytical Normals ($0)`;
   });
 
-  // 4. Run Upgrade #6: Apple Depth Pro 2 (`apple/DepthPro2-B`) Native MPS Metric Depth + Analytical 3D Normals ($0!)
-  const depthOut = execFileSync(
-    'uv',
-    ['run', '--with', 'git+https://github.com/apple-aiml-research/ml-depth-pro-2', 'python3', path.join(ROOT, 'coevolution/local_depthpro2.py'), '--mode', 'views', '--views-dir', outDir],
-    { encoding: 'utf8' },
-  );
-  console.log('  [Apple DepthPro2-B MPS]', depthOut.trim().split('\n').pop());
+  // 4. Depth + normals ($0, local). `--depth-backend`:
+  //      depthpro2      (default, unchanged) Apple Depth Pro 2 per-view metric depth
+  //      depthanything  Depth-Anything-V2-Small per-view affine fit (`local_neural_depth.py`)
+  //      mapanything    Co-Evolution v3: MapAnything multi-view metric depth conditioned on the exact
+  //                     poses/intrinsics (+ interior depth anchor); also writes metric delta + confidence maps
+  const depthBackend = String(args['depth-backend'] || 'depthpro2');
+  if (!DEPTH_BACKENDS.includes(depthBackend)) throw new Error(`--depth-backend must be one of ${DEPTH_BACKENDS.join(' | ')}`);
+  let depthOut;
+  if (depthBackend === 'mapanything') {
+    bumpState((st) => { st.activeStage = `Gen ${genIdx}: MapAnything multi-view metric depth + confidence ($0, local)`; });
+    depthOut = execFileSync(
+      MAPANYTHING_PYTHON,
+      [path.join(ROOT, 'coevolution/local_mapanything.py'), '--mode', 'views', '--views-dir', outDir, '--conditioning', String(args['ma-conditioning'] || 'pose+depth')],
+      { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 },
+    );
+  } else if (depthBackend === 'depthanything') {
+    depthOut = execFileSync(MPS_PYTHON, [path.join(ROOT, 'coevolution/local_neural_depth.py'), '--mode', 'views', '--views-dir', outDir], { encoding: 'utf8' });
+  } else {
+    depthOut = execFileSync(
+      'uv',
+      ['run', '--with', 'git+https://github.com/apple-aiml-research/ml-depth-pro-2', 'python3', path.join(ROOT, 'coevolution/local_depthpro2.py'), '--mode', 'views', '--views-dir', outDir],
+      { encoding: 'utf8' },
+    );
+  }
+  console.log(`  [depth backend: ${depthBackend}]`, depthOut.trim().split('\n').pop());
+  if (depthBackend === 'mapanything') {
+    try {
+      const ma = JSON.parse(fs.readFileSync(path.join(outDir, 'mapanything_meta.json'), 'utf8'));
+      bumpState((st) => {
+        st.depthBackend = 'mapanything';
+        st.normalModel = `MapAnything (${ma.model}) · multi-view metric depth · ${ma.device}/${ma.precision} ($0)`;
+        const g = st.generations[genIdx];
+        if (g) {
+          g.depthBackend = 'mapanything';
+          g.mapanything = {
+            conditioning: ma.conditioning, device: ma.device, precision: ma.precision, runtimeS: ma.runtime_s, peakRamMb: ma.peak_ram_mb,
+            interiorMaeMm: ma.interior_mae_mm, multiviewReprojErrMm: ma.multiview_reproj_err_mm, overhangPxPct: ma.overhang_px_pct,
+            deltaHeatmaps: views.map((v) => `${webPrefix}/gen${genIdx}/views/${v.id}_mapanything_delta.png`),
+          };
+        }
+      });
+    } catch {}
+  }
   try {
     const dpInfo = JSON.parse(depthOut.trim().split('\n').pop());
     if (dpInfo.meanIou) {
