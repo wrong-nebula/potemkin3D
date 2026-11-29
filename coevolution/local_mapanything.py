@@ -174,13 +174,20 @@ def _grid(dst: int, src: int) -> np.ndarray:
 
 
 def resample(arr: np.ndarray, dst: int, mode: str = "linear") -> np.ndarray:
-    import cv2
-
+    """Square resize with exact float bilinear weights (cv2.remap quantises weights to 1/32 px,
+    which is ~0.4 mm of depth on a slanted wall at 20 m). Border pixels replicate."""
     src = arr.shape[0]
-    xs = _grid(dst, src)
-    mx, my = np.meshgrid(xs, xs)
-    interp = cv2.INTER_NEAREST if mode == "nearest" else cv2.INTER_LINEAR
-    return cv2.remap(arr.astype(np.float32), mx, my, interp, borderMode=cv2.BORDER_REPLICATE)
+    xs = _grid(dst, src).astype(np.float64)
+    if mode == "nearest":
+        idx = np.clip(np.rint(xs).astype(int), 0, src - 1)
+        return arr[np.ix_(idx, idx)].astype(np.float32)
+    fl = np.floor(xs)
+    x0 = np.clip(fl.astype(int), 0, src - 1)
+    x1 = np.clip(fl.astype(int) + 1, 0, src - 1)
+    w = xs - fl
+    a = arr.astype(np.float64)
+    rows = a[x0] * (1.0 - w)[:, None] + a[x1] * w[:, None]
+    return (rows[:, x0] * (1.0 - w)[None, :] + rows[:, x1] * w[None, :]).astype(np.float32)
 
 
 def resample_depth(depth: np.ndarray, valid: np.ndarray, dst: int) -> tuple[np.ndarray, np.ndarray]:
