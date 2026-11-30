@@ -123,7 +123,22 @@ describe('object material presets and prompts', () => {
       object: true,
     });
     expect(text).toMatch(/silhouette/);
+    expect(text).toMatch(/neutral grey studio background/i);
     expect(text).not.toMatch(/windows, doors, shutters/);
     expect(text).not.toMatch(/bare paving/);
+
+    const fillText = prompts.caption({
+      look: 'weathered painted steel patrol rover with rubber tyres',
+      roofLook: '',
+      parts: 'armour chassis (center), steel barrel (left)',
+      mode: 'fill',
+      floor: false,
+      overcast: true,
+      object: true,
+      guide: 'semantic-ao',
+    });
+    expect(fillText).toMatch(/solid uniform neutral grey studio background/i);
+    expect(fillText).toMatch(/never turn the grey studio backdrop into walls/i);
+    expect(fillText).toMatch(/deep bores and recesses softly lit/i);
   });
 });

@@ -5,6 +5,7 @@ import { aoImage, withOcclusion } from './ao';
 import type { Engine } from './engine';
 import { toCanvas } from './image';
 import { encodeUastcKtx2, rewriteGlbWithKtx2 } from './ktx2';
+import { stage, stageAsync } from './profile';
 
 export interface ExportOptions {
   /** Texture container inside the GLB: `'png'` (default) or `'ktx2'` (Khronos UASTC 4×4 `KHR_texture_basisu`). */
@@ -37,7 +38,7 @@ export async function exportGlb(engine: Engine, opts: ExportOptions = {}): Promi
     if (colour) t.colorSpace = THREE.SRGBColorSpace;
     textures.push(t);
     if (useKtx2) {
-      ktx2ByName.set(t.name, encodeUastcKtx2(pixels, s, s, { srgb: colour, mipmaps }));
+      ktx2ByName.set(t.name, stage('export.ktx2', () => encodeUastcKtx2(pixels, s, s, { srgb: colour, mipmaps })));
     }
     return t;
   };
@@ -47,7 +48,7 @@ export async function exportGlb(engine: Engine, opts: ExportOptions = {}): Promi
   const ormAll = pbr ? (ao ? withOcclusion(pbr.orm, pbr.size, ao, ormGuide) : pbr.orm) : undefined;
   const aoAll = ao && !pbr ? aoImage(ao) : undefined;
   const material = (k: number): THREE.Material => {
-    const map = texture(grid === 1 ? atlas.readBytes().data : atlas.pageBytes(k), atlas.pageSize, true);
+    const map = texture(stage('export.readAtlas', () => (grid === 1 ? atlas.readBytes().data : atlas.pageBytes(k))), atlas.pageSize, true);
     if (!engine.clay.lighting.overcast && !pbr && !engine.ao) return new THREE.MeshBasicMaterial({ map });
     if (pbr) {
       const pageOrm = pageOf(ormAll!, pbr.size, grid, k);
@@ -68,10 +69,10 @@ export async function exportGlb(engine: Engine, opts: ExportOptions = {}): Promi
     mesh = new THREE.Mesh(paged.geometry, paged.pages.map(material));
   }
   mesh.name = engine.level.name;
-  const glb = (await new GLTFExporter().parseAsync(mesh, { binary: true, maxTextureSize: atlas.pageSize })) as ArrayBuffer;
+  const glb = (await stageAsync('export.gltf', () => new GLTFExporter().parseAsync(mesh, { binary: true, maxTextureSize: atlas.pageSize }))) as ArrayBuffer;
   for (const t of textures) t.dispose();
   made?.dispose();
-  return useKtx2 ? rewriteGlbWithKtx2(glb, ktx2ByName) : glb;
+  return useKtx2 ? stage('export.rewrite', () => rewriteGlbWithKtx2(glb, ktx2ByName)) : glb;
 }
 
 /** The part of a square map (`size` px, made over the whole texture space) that lies on page `k`. */

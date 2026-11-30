@@ -1,11 +1,28 @@
 /* Modified from Patch Trompe by the Potemkin contributors; see NOTICE and PROVENANCE.md. */
+import { readFileSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { defineConfig, loadEnv, type Plugin } from 'vite';
 
 const FAL_HOST = /(^|\.)fal\.(ai|run|media)$/;
 const LOOPBACK_HOST = /^(127\.0\.0\.1|localhost|::1|\[::1\])$/;
+const OPENROUTER_ALLOWED_PATH = /^\/(images|chat\/completions|models)$/;
+
+function allowedExternalHttpsImage(raw: string): URL | null {
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== 'https:') return null;
+    const h = u.hostname.toLowerCase();
+    if (LOOPBACK_HOST.test(h) || h.endsWith('.local') || h.endsWith('.internal')) return null;
+    if (/^(10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|0\.)/.test(h)) return null;
+    if (/^\[?(fc|fd|fe80|::1)/i.test(h)) return null;
+    return u;
+  } catch {
+    return null;
+  }
+}
 
 function allowedLocalTarget(raw: string): URL | null {
   try {
@@ -125,6 +142,51 @@ function falProxy(): Plugin {
           fail(res, 502, `media fetch error: ${(e as Error).message}`);
         }
       });
+      // CORS-free media passthrough for remote HTTPS images returned by OpenRouter /images.
+      server.middlewares.use('/api/openrouter/media', async (req, res) => {
+        const raw = new URL(req.url ?? '', 'http://x').searchParams.get('url');
+        const target = raw ? allowedExternalHttpsImage(raw) : null;
+        if (!target) return fail(res, 400, 'bad openrouter media url');
+        try {
+          const r = await fetch(target);
+          res.statusCode = r.status;
+          res.setHeader('content-type', r.headers.get('content-type') ?? 'application/octet-stream');
+          res.end(Buffer.from(await r.arrayBuffer()));
+        } catch (e) {
+          fail(res, 502, `openrouter media fetch error: ${(e as Error).message}`);
+        }
+      });
+      // Native OpenRouter proxy: browser never sees OPENROUTER_API_KEY. Strictly limited to /images, /chat/completions, /models.
+      server.middlewares.use('/api/openrouter', async (req, res) => {
+        const key = process.env.OPENROUTER_API_KEY;
+        if (!key) return fail(res, 500, 'OPENROUTER_API_KEY is not set where the dev server runs');
+        const subpath = (req.url ?? '').split('?')[0];
+        if (!OPENROUTER_ALLOWED_PATH.test(subpath)) return fail(res, 403, `OpenRouter path not allowed: ${subpath}`);
+        const target = `https://openrouter.ai/api/v1${subpath}`;
+        const headers: Record<string, string> = {
+          authorization: `Bearer ${key}`,
+          accept: 'application/json',
+        };
+        for (const k of ['content-type', 'http-referer', 'x-title'] as const) {
+          if (typeof req.headers[k] === 'string') headers[k] = req.headers[k];
+        }
+        const method = req.method ?? 'POST';
+        try {
+          const r = await fetch(target, {
+            method,
+            headers,
+            body: method === 'GET' || method === 'HEAD' ? undefined : new Uint8Array(await body(req)),
+          });
+          res.statusCode = r.status;
+          const ct = r.headers.get('content-type');
+          if (ct) res.setHeader('content-type', ct);
+          const reqId = r.headers.get('x-request-id');
+          if (reqId) res.setHeader('x-request-id', reqId);
+          res.end(Buffer.from(await r.arrayBuffer()));
+        } catch (e) {
+          fail(res, 502, `openrouter proxy error: ${(e as Error).message}`);
+        }
+      });
       // CORS-free passthrough for local inference servers (ComfyUI :8188, diffusers :8000, Hunyuan3D-Paint :8081).
       // Strictly restricted to loopback or an explicit server-configured LOCAL_MODEL_URL host.
       server.middlewares.use('/api/local/proxy', async (req, res) => {
@@ -209,8 +271,20 @@ function falProxy(): Plugin {
 }
 
 export default defineConfig(({ mode }) => {
-  // FAL_KEY may live in .env.local (gitignored) instead of the shell; it stays on the server either way.
+  // FAL_KEY and OPENROUTER_API_KEY may live in .env.local (gitignored) instead of the shell; both stay on the server.
   process.env.FAL_KEY ??= loadEnv(mode, import.meta.dirname, 'FAL_').FAL_KEY;
+  const orEnv = loadEnv(mode, import.meta.dirname, 'OPENROUTER_');
+  process.env.OPENROUTER_API_KEY ??= orEnv.OPENROUTER_API_KEY;
+  if (!process.env.OPENROUTER_API_KEY) {
+    const keyFile = process.env.OPENROUTER_API_KEY_FILE ?? orEnv.OPENROUTER_API_KEY_FILE;
+    if (keyFile) {
+      const expanded = keyFile.startsWith('~/') ? path.join(os.homedir(), keyFile.slice(2)) : keyFile;
+      try {
+        const raw = readFileSync(expanded, 'utf8').trim();
+        if (raw) process.env.OPENROUTER_API_KEY = raw;
+      } catch { /* optional key file */ }
+    }
+  }
   return {
     plugins: [falProxy()],
     server: { port: 5178, strictPort: false },

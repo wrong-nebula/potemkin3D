@@ -1,5 +1,6 @@
 /* Modified from Patch Trompe by the Potemkin contributors; see NOTICE and PROVENANCE.md. */
 import * as THREE from 'three';
+import { profiling, stage } from './profile';
 import { byteTarget, floatTarget, passMaterial, type Gpu } from './gpu';
 import { estimatePlaneTolerance, JBU_ATLAS_GLSL } from './jbu';
 import type { Level } from './scene';
@@ -43,6 +44,7 @@ const PROJECT_FRAG = /* glsl */ `
 precision highp float;
 uniform sampler2D prev;
 uniform sampler2D gPos;
+uniform sampler2D gNrm;
 uniform sampler2D comp;
 uniform mat4 viewProj;
 uniform vec3 camPos;
@@ -53,9 +55,21 @@ uniform float guard;
 uniform float margin;
 uniform vec2 texel;
 uniform float edgeRadius;
+uniform float hasNormalBuf;
+uniform float hasPartLabels;
+uniform float zBiasAbs;
+uniform float zBiasRel;
+uniform float edgeRel;
+uniform float edgeAbs;
 in vec3 vWorld;
 in vec3 vNormal;
+flat in float vLabel;
 layout(location = 0) out vec4 outColor;
+vec4 fetchGNormal(vec2 uv) {
+  ivec2 sz = textureSize(gNrm, 0);
+  ivec2 ij = clamp(ivec2(floor(uv * vec2(sz))), ivec2(0), sz - 1);
+  return texelFetch(gNrm, ij, 0);
+}
 void main() {
   vec4 old = texelFetch(prev, ivec2(gl_FragCoord.xy), 0);
   outColor = old;
@@ -67,32 +81,74 @@ void main() {
   vec2 suv = ndc.xy * 0.5 + 0.5;
   vec3 toCam = camPos - vWorld;
   float dist = length(toCam);
-  float cosv = dot(normalize(vNormal), toCam / dist);
+  vec3 surfNrm = normalize(vNormal);
+  float cosv = dot(surfNrm, toCam / dist);
   // a surface seen at too low an angle comes out stretched: leave it to a view that sees it better
   if (cosv < minCos) return;
   vec4 g = texture(gPos, suv);
   bool sky = g.w <= 0.0;
-  if (!sky && dist > g.w + 0.02 + 0.01 * dist) return;
+  if (!sky && dist > g.w + zBiasAbs + zBiasRel * dist) return;
+  // Exact semantic part-ID & surface-orientation lock: a view pixel belonging to a different part (bolt over flange)
+  // OR a strongly perpendicular same-part protrusion (>70 deg normal jump, e.g. thin cast-iron rib or bore lip)
+  // must never project onto this surface even when its depth step is sub-centimetre.
+  if (!sky && hasNormalBuf > 0.5) {
+    vec4 gn = fetchGNormal(suv);
+    if (gn.a > 0.5) {
+      if (hasPartLabels > 0.5 && abs((gn.a - 1.0) - vLabel) > 0.5) return;
+      float gnLen = length(gn.xyz);
+      if (gnLen > 0.5 && dot(surfNrm, gn.xyz / gnLen) < 0.35) return;
+    }
+  }
   // detail: under 1 when the image holds fewer pixels of real detail than its size (a model that paints small)
   float q = detail * cosv / max(dist, 0.5);
-  // Near a silhouette the model's image is least trustworthy (slight misalignment paints the wrong side onto
-  // the edge), so capture it at reduced quality: a view that sees it away from an edge will replace it.
+  // Near a silhouette, semantic part boundary, or sharp normal crease the model's image is least trustworthy
+  // (slight misalignment paints the wrong side onto the edge), so capture it at reduced quality.
   float edge = 0.0;
+  float edgeStep = edgeRel * g.w + edgeAbs;
   for (int k = 0; k < 8; k++) {
     float a = 0.7853982 * float(k);
-    vec4 n = texture(gPos, suv + vec2(cos(a), sin(a)) * edgeRadius * texel);
-    if (n.w <= 0.0 || abs(n.w - g.w) > 0.04 * g.w) edge = 1.0;
+    vec2 nuv = suv + vec2(cos(a), sin(a)) * edgeRadius * texel;
+    vec4 n = texture(gPos, nuv);
+    if (n.w <= 0.0 || abs(n.w - g.w) > edgeStep) {
+      edge = 1.0;
+    } else if (hasNormalBuf > 0.5) {
+      vec4 nn = fetchGNormal(nuv);
+      if (nn.a > 0.5) {
+        if (hasPartLabels > 0.5 && abs((nn.a - 1.0) - vLabel) > 0.5) {
+          edge = 1.0;
+        } else {
+          float nnLen = length(nn.xyz);
+          if (nnLen > 0.5 && dot(surfNrm, nn.xyz / nnLen) < 0.45) edge = 1.0;
+        }
+      }
+    }
   }
   q *= mix(1.0, 0.3, edge);
-  // Right beside something nearer (a glazing bar in front of a building, a column in front of a wall) the image
-  // belongs to that nearer thing as often as not, and would be painted onto this surface as a ghost of it. Skip it:
-  // a gap can be found and filled, a ghost cannot.
+  // Right beside something nearer (a column in front of a wall, a protruding bolt/fastener, OR a same-part
+  // protruding rib/boss/bore-rim with sharp normal break) the image often bleeds that nearer feature onto the
+  // background as a ghost. Skip it: a gap can be filled, a ghost cannot.
+  // Note: for same-part geometry, require BOTH a real foreground protrusion step (not a 2 mm chamfer/bevel/groove)
+  // AND a steep normal break (dot < 0.25) on the inner ring so curved mechanical flanges & fillets keep full coverage.
   if (guard > 0.0) {
+    float guardNearDepth = (1.0 - edgeRel) * g.w - edgeAbs;
+    float crossPartNearDepth = g.w - max(zBiasAbs * 2.0, 0.35 * edgeAbs);
+    float samePartNearDepth = (1.0 - 0.35 * edgeRel) * g.w - 0.60 * edgeAbs;
     for (int k = 0; k < 8; k++) {
       float a = 0.7853982 * float(k);
       for (int r = 1; r <= 2; r++) {
-        vec4 n = texture(gPos, suv + vec2(cos(a), sin(a)) * guard * 0.5 * float(r) * texel);
-        if (n.w > 0.0 && n.w < 0.96 * g.w - 0.02) return;
+        vec2 nuv = suv + vec2(cos(a), sin(a)) * guard * 0.5 * float(r) * texel;
+        vec4 n = texture(gPos, nuv);
+        if (n.w > 0.0 && n.w < guardNearDepth) return;
+        if (hasNormalBuf > 0.5 && n.w > 0.0 && n.w < crossPartNearDepth) {
+          vec4 nn = fetchGNormal(nuv);
+          if (nn.a > 0.5) {
+            if (hasPartLabels > 0.5 && abs((nn.a - 1.0) - vLabel) > 0.5) return;
+            if (r == 1 && n.w < samePartNearDepth) {
+              float nnLen = length(nn.xyz);
+              if (nnLen > 0.5 && dot(surfNrm, nn.xyz / nnLen) < 0.25) return;
+            }
+          }
+        }
       }
     }
   }
@@ -102,6 +158,72 @@ void main() {
   if (c.a < 0.5) return;
   outColor = vec4(c.rgb / c.a, q);
 }`;
+
+/**
+ * Scale-aware occlusion and silhouette thresholds derived from the asset's bounding radius and mode.
+ * Architectural levels retain the original 2–20 cm floors; discrete objects / mechanical props (`mode === 'object'`
+ * or bounding radius < 4 m) tighten depth tolerances proportionally so centimetre-scale bolts, ribs and trim
+ * properly occlude background surfaces without ghosting.
+ */
+export interface ProjectionDepthConfig {
+  isObject: boolean;
+  radius: number;
+  zBiasAbs: number;
+  zBiasRel: number;
+  edgeRel: number;
+  edgeAbs: number;
+  avmDepthJump: number;
+  avmMinDepthStep: number;
+  gateDepthJump: number;
+  gateMinDepthStep: number;
+  consDepthRel: number;
+  consDepthAbs: number;
+  consZBiasAbs: number;
+  consZBiasRel: number;
+}
+
+export function projectionDepthConfig(level: Pick<Level, 'bounds' | 'mode'>): ProjectionDepthConfig {
+  const size = level.bounds.getSize(new THREE.Vector3());
+  const radius = Math.max(0.1, size.length() * 0.5);
+  const isObject = level.mode === 'object' || radius < 4.0;
+  if (!isObject) {
+    return {
+      isObject: false,
+      radius,
+      zBiasAbs: 0.02,
+      zBiasRel: 0.01,
+      edgeRel: 0.04,
+      edgeAbs: 0.02,
+      avmDepthJump: 0.08,
+      avmMinDepthStep: 0.15,
+      gateDepthJump: 0.07,
+      gateMinDepthStep: 0.18,
+      consDepthRel: 0.04,
+      consDepthAbs: 0.025,
+      consZBiasAbs: 0.025,
+      consZBiasRel: 0.015,
+    };
+  }
+  const zBiasAbs = THREE.MathUtils.clamp(0.002 * radius, 0.001, 0.015);
+  const edgeAbs = THREE.MathUtils.clamp(0.004 * radius, 0.002, 0.015);
+  const minStep = THREE.MathUtils.clamp(0.012 * radius, 0.008, 0.12);
+  return {
+    isObject: true,
+    radius,
+    zBiasAbs,
+    zBiasRel: 0.002,
+    edgeRel: 0.012,
+    edgeAbs,
+    avmDepthJump: 0.02,
+    avmMinDepthStep: minStep,
+    gateDepthJump: 0.02,
+    gateMinDepthStep: minStep,
+    consDepthRel: 0.012,
+    consDepthAbs: edgeAbs,
+    consZBiasAbs: Math.max(0.002, zBiasAbs * 1.25),
+    consZBiasRel: 0.003,
+  };
+}
 
 /**
  * World position and normal per texel, for baking in texture space. The normal's a is 1 where a triangle covers the
@@ -495,7 +617,12 @@ export class Atlas {
   revision = 0;
   /** The texture's size along a side, all its pages together. */
   readonly size: number;
+  /** Scale-aware occlusion & silhouette thresholds derived from the asset's bounding radius and mode. */
+  readonly depthCfg: ProjectionDepthConfig;
+  private readonly hasPartLabels: boolean;
   private readonly pages: Page[] = [];
+  /** The small target `coverage()` counts painted texels in, made on first use. */
+  private coverageTarget?: THREE.WebGLRenderTarget;
   /** Two working textures, shared by all the pages: a page is worked on alone. */
   private b: THREE.WebGLRenderTarget;
   private readonly temp: THREE.WebGLRenderTarget;
@@ -528,12 +655,16 @@ export class Atlas {
     this.temp = floatTarget(pageSize, pageSize, { half: true, linear: true });
     this.display = new THREE.WebGLArrayRenderTarget(pageSize, pageSize, grid * grid, { type: THREE.HalfFloatType, format: THREE.RGBAFormat,
       minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, depthBuffer: false, generateMipmaps: false });
+    this.depthCfg = projectionDepthConfig(level);
+    this.hasPartLabels = level.labels.length > 1;
     this.projectMat = new THREE.ShaderMaterial({
       glslVersion: THREE.GLSL3, vertexShader: UV_VERT, fragmentShader: PROJECT_FRAG, side: THREE.DoubleSide,
       depthTest: false, depthWrite: false,
-      uniforms: { page: this.pageU, prev: { value: null }, gPos: { value: null }, comp: { value: null }, viewProj: { value: new THREE.Matrix4() }, detail: { value: 1 }, minCos: { value: 0.08 }, guard: { value: 0 }, margin: { value: 0 },
+      uniforms: { page: this.pageU, prev: { value: null }, gPos: { value: null }, gNrm: { value: null }, comp: { value: null }, viewProj: { value: new THREE.Matrix4() }, detail: { value: 1 }, minCos: { value: 0.08 }, guard: { value: 0 }, margin: { value: 0 },
         camPos: { value: new THREE.Vector3() }, ratio: { value: 0.4 }, texel: { value: new THREE.Vector2(1 / 1024, 1 / 1024) },
-        edgeRadius: { value: 6 } },
+        edgeRadius: { value: 6 }, hasNormalBuf: { value: 0 }, hasPartLabels: { value: 0 },
+        zBiasAbs: { value: this.depthCfg.zBiasAbs }, zBiasRel: { value: this.depthCfg.zBiasRel },
+        edgeRel: { value: this.depthCfg.edgeRel }, edgeAbs: { value: this.depthCfg.edgeAbs } },
     });
     this.islandMat = new THREE.ShaderMaterial({
       glslVersion: THREE.GLSL3, vertexShader: UV_VERT, fragmentShader: ISLAND_FRAG, side: THREE.DoubleSide,
@@ -599,9 +730,12 @@ export class Atlas {
    * @param guard how close to a nearer surface's outline (px at a 1024 px view) a farther surface is left unpainted; 0 = off
    * @param margin the share of the image's side along each border that is not painted from
    */
-  project(camera: THREE.Camera, gPos: THREE.Texture, comp: THREE.Texture, ratio: number, detail = 1, minCos = 0.08, guard = 0, margin = 0) {
+  project(camera: THREE.Camera, gPos: THREE.Texture, comp: THREE.Texture, ratio: number, detail = 1, minCos = 0.08, guard = 0, margin = 0, gNrm?: THREE.Texture) {
     const u = this.projectMat.uniforms;
     u.gPos.value = gPos;
+    u.gNrm.value = gNrm ?? gPos;
+    u.hasNormalBuf.value = gNrm ? 1.0 : 0.0;
+    u.hasPartLabels.value = gNrm && this.hasPartLabels ? 1.0 : 0.0;
     u.comp.value = comp;
     u.viewProj.value.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
     u.camPos.value.setFromMatrixPosition(camera.matrixWorld);
@@ -624,6 +758,11 @@ export class Atlas {
     });
     this.uvMesh.material = this.islandMat;
     this.revision++;
+  }
+
+  /** Profiling only: wait for the GPU to finish what was drawn into the pages (core/profile.ts). */
+  syncForProfile() {
+    this.gpu.sync(this.temp);
   }
 
   /** Fill UV gutters around islands so bilinear sampling never pulls in unpainted texels. */
@@ -975,21 +1114,26 @@ export class Atlas {
 
   /** Share of island texels painted so far (sampled every 8th texel). */
   coverage(): number {
+    return stage('atlas.coverage', () => this.coverageNow());
+  }
+
+  private coverageNow(): number {
     const n = Math.floor(this.pageSize / 8);
-    const rt = byteTarget(n, n, { linear: false });
+    // One small target kept for the run: a fresh render target a call made the first readback from it the slowest
+    // part of a view (its texture was allocated and cleared in the GPU process on that read).
+    const rt = this.coverageTarget ??= byteTarget(n, n, { linear: false });
     let island = 0;
     let known = 0;
     for (const page of this.pages) {
       this.statsMat.uniforms.src.value = page.a.texture;
       this.statsMat.uniforms.islands.value = page.islands.texture;
-      this.gpu.pass(this.statsMat, rt);
-      const px = this.gpu.readU8(rt, 0, false);
+      stage('cov.pass', () => { this.gpu.pass(this.statsMat, rt); if (profiling()) this.gpu.sync(); });
+      const px = stage('cov.read', () => this.gpu.readU8(rt, 0, false));
       for (let i = 0; i < px.length; i += 4) {
         if (px[i] > 127) island++;
         if (px[i + 1] > 127) known++;
       }
     }
-    rt.dispose();
     return island ? known / island : 0;
   }
 
@@ -1070,6 +1214,7 @@ export class Atlas {
 
   dispose() {
     for (const t of [...this.pages.flatMap((p) => [p.a, p.islands]), this.b, this.temp, this.display]) t.dispose();
+    this.coverageTarget?.dispose();
     for (const m of [this.projectMat, this.islandMat, this.copyMat, this.copyLayerMat, this.dilateMat, this.bytesMat, this.cellMat, this.statsMat]) m.dispose();
   }
 }

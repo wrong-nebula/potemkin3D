@@ -1,6 +1,8 @@
 import * as THREE from 'three';
+import { projectionDepthConfig } from './atlas';
 import type { Engine } from './engine';
 import { floatTarget } from './gpu';
+import { stage } from './profile';
 import { makeCamera, type ViewSpec } from './views';
 
 /**
@@ -31,6 +33,11 @@ export interface ProjectedAtlasView {
   rgba: Uint8ClampedArray;
   /** Per-texel confidence `w = (lens * cosθ / d) * depthContinuity * rimFade`, 0 where unobserved. */
   weight: Float32Array;
+  /**
+   * Optional per-texel silhouette continuity in `[0, 1]` from the projecting view (`1` = clean interior,
+   * `< 0.85` = near a 3D depth/part occlusion silhouette where foreground halo/overhang bleed can occur).
+   */
+  continuity?: Float32Array;
 }
 
 export interface ConsolidateOptions {
@@ -50,8 +57,18 @@ export interface ConsolidateOptions {
   mrfSmooth?: number;
   /** Use tangent-plane & depth-weighted bilateral soft back-projection attention instead of hard point sampling (default false). */
   softBackproject?: boolean;
+  /**
+   * InstanceRecon-inspired cross-view free-space / silhouette bleed carving: zeros out near-silhouette observations
+   * (`continuity < 0.85`) that disagree strongly with clean interior views (`continuity >= 0.90`) before tangent-flow,
+   * MRF labeling, and Screened-Poisson stitching (default `true`).
+   */
+  carveBleed?: boolean;
   /** Optional list of outlier view indices (e.g. flagged by `fitSurfaceGaussianField` / `Critic`) whose weights are attenuated `0.05×`. */
   dropViews?: number[];
+  /** Surgical per-`(view, part)` consensus outlier pairs (`core/decision-gate.ts`) whose weights on that part are attenuated `0.02×` while keeping the view's clean parts. */
+  dropViewParts?: { view: number; part: number }[];
+  /** Minimum viewing cosine for downward-facing ceiling/soffit texels (`ny < -0.6`) so arches don't smear onto ceilings (default `0`). */
+  ceilingMinCos?: number;
   /** Minimum view cosine (default `engine.options.minCos`). */
   minCos?: number;
   /** Frame border margin skipped during back-projection (default `engine.options.frameMargin`). */
@@ -63,6 +80,10 @@ export interface ConsolidateResult {
   views: number;
   /** Views whose overlap triggered non-zero tangent-flow advection. */
   flowAdvected: number;
+  /** Unique atlas texels where cross-view silhouette bleed carving removed a disagreeing near-silhouette observation. */
+  carvedTexels?: number;
+  /** Total `(view, texel)` observations hard-carved to unassigned by cross-view silhouette bleed carving. */
+  carvedObservations?: number;
   before: SeamScore;
   /** Seam score of the discrete MRF label assignment prior to Screened-Poisson stitching (when `mrf` is enabled). */
   mrfBefore?: SeamScore;
@@ -74,25 +95,126 @@ export interface ConsolidateResult {
  * Per-pixel depth continuity in `[0, 1]` on a top-down view position/depth buffer (`gPos`: xyz + distance, `<= 0` = sky).
  * Drops sharply at occlusion silhouettes (`> 4%` depth jump) so foreground rims never bleed onto background walls.
  */
-export function depthContinuity(gPos: ArrayLike<number>, width: number, height: number): Float32Array {
+export function depthContinuity(
+  gPos: ArrayLike<number>,
+  width: number,
+  height: number,
+  opts: { depthRel?: number; depthAbs?: number; gNrm?: ArrayLike<number> } = {},
+): Float32Array {
+  const depthRel = opts.depthRel ?? 0.04;
+  const depthAbs = opts.depthAbs ?? 0.025;
+  const gNrm = opts.gNrm;
+  const partStep = Math.min(0.008, depthAbs * 0.5);
   const out = new Float32Array(width * height);
   for (let y = 0; y < height; y++) {
     for (let x = 0; x < width; x++) {
       const i = y * width + x;
       const d = gPos[4 * i + 3];
       if (!(d > 0)) continue;
+      const pid = gNrm && gNrm[4 * i + 3] >= 0.5 ? Math.round(gNrm[4 * i + 3]) - 1 : -1;
+      const nx0 = gNrm ? gNrm[4 * i] : 0, ny0 = gNrm ? gNrm[4 * i + 1] : 0, nz0 = gNrm ? gNrm[4 * i + 2] : 0;
       let maxJump = 0, silhouette = false;
       for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1], [2, 0], [-2, 0], [0, 2], [0, -2]]) {
         const nx = x + dx, ny = y + dy;
         if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue;
-        const nd = gPos[4 * (ny * width + nx) + 3];
+        const ni = ny * width + nx;
+        const nd = gPos[4 * ni + 3];
         if (!(nd > 0)) { silhouette = true; break; }
         const jump = Math.abs(nd - d);
         if (jump > maxJump) maxJump = jump;
+        if (gNrm && gNrm[4 * ni + 3] >= 0.5 && d - nd > partStep) {
+          const otherPid = Math.round(gNrm[4 * ni + 3]) - 1;
+          const dot = nx0 * gNrm[4 * ni] + ny0 * gNrm[4 * ni + 1] + nz0 * gNrm[4 * ni + 2];
+          if ((pid >= 0 && otherPid !== pid) || dot < 0.45) { silhouette = true; break; }
+        }
       }
-      const thresh = 0.04 * d + 0.025;
+      const thresh = depthRel * d + depthAbs;
       if (silhouette || maxJump > thresh) out[i] = 0.08;
-      else out[i] = Math.exp(-maxJump / (0.02 * d + 0.01));
+      else out[i] = Math.exp(-maxJump / (0.5 * depthRel * d + 0.4 * depthAbs));
+    }
+  }
+  return out;
+}
+
+/**
+ * Extended far-side silhouette proximity continuity in `[0, 1]` built on top of `depthContinuity`:
+ * dilates far-side occlusion edges outward along the background surface for `farBandPx` rings (default `8 px` at 1024)
+ * with smoothly ramping continuity `0.08..0.77` (`< 0.85`), enabling cross-view silhouette bleed carving without
+ * affecting clean interior views (`≈ 1.0`) or altering foreground weights.
+ */
+function silhouetteContinuity(
+  gPos: ArrayLike<number>,
+  width: number,
+  height: number,
+  opts: { depthRel?: number; depthAbs?: number; gNrm?: ArrayLike<number>; farBandPx?: number } = {},
+): Float32Array {
+  const n = width * height;
+  const out = new Float32Array(n).fill(1);
+  const farBandPx = Math.max(0, Math.round(opts.farBandPx ?? Math.max(2, Math.round((8 * width) / 1024))));
+  if (farBandPx === 0) return out;
+  const depthRel = opts.depthRel ?? 0.04;
+  const depthAbs = opts.depthAbs ?? 0.025;
+  const gNrm = opts.gNrm;
+  const partStep = Math.min(0.008, depthAbs * 0.5);
+  const stepTol = Math.max(0.004, partStep);
+
+  const distRing = new Int16Array(n).fill(-1);
+  const queue: number[] = [];
+
+  for (let y = 1; y < height - 1; y++) {
+    for (let x = 1; x < width - 1; x++) {
+      const i = y * width + x;
+      const d = gPos[4 * i + 3];
+      if (!(d > 0)) continue;
+      const thresh = depthRel * d + depthAbs;
+      const pid = gNrm && gNrm[4 * i + 3] >= 0.5 ? Math.round(gNrm[4 * i + 3]) - 1 : -1;
+      const nx0 = gNrm ? gNrm[4 * i] : 0, ny0 = gNrm ? gNrm[4 * i + 1] : 0, nz0 = gNrm ? gNrm[4 * i + 2] : 0;
+      let isFar = false;
+      for (const j of [i - 1, i + 1, i - width, i + width]) {
+        const nd = gPos[4 * j + 3];
+        if (!(nd > 0)) continue;
+        if (d - nd > thresh) { isFar = true; break; }
+        if (gNrm && gNrm[4 * j + 3] >= 0.5 && d - nd > partStep) {
+          const otherPid = Math.round(gNrm[4 * j + 3]) - 1;
+          const dot = nx0 * gNrm[4 * j] + ny0 * gNrm[4 * j + 1] + nz0 * gNrm[4 * j + 2];
+          if ((pid >= 0 && otherPid !== pid) || dot < 0.45) { isFar = true; break; }
+        }
+      }
+      if (isFar) {
+        distRing[i] = 0;
+        out[i] = 0.08;
+        queue.push(i);
+      }
+    }
+  }
+
+  let head = 0;
+  while (head < queue.length) {
+    const i = queue[head++];
+    const r = distRing[i];
+    if (r >= farBandPx) continue;
+    const x = i % width, y = (i - x) / width;
+    const di = gPos[4 * i + 3];
+    const pid = gNrm && gNrm[4 * i + 3] >= 0.5 ? Math.round(gNrm[4 * i + 3]) - 1 : -1;
+    const nextR = r + 1;
+    const nextCont = 0.15 + 0.62 * (nextR / farBandPx);
+
+    for (let dy = -1; dy <= 1; dy++) {
+      const ny = y + dy;
+      if (ny < 0 || ny >= height) continue;
+      for (let dx = -1; dx <= 1; dx++) {
+        if (dx === 0 && dy === 0) continue;
+        const nx = x + dx;
+        if (nx < 0 || nx >= width) continue;
+        const nb = ny * width + nx;
+        if (distRing[nb] >= 0) continue;
+        const dnb = gPos[4 * nb + 3];
+        if (!(dnb > 0) || dnb < di - stepTol) continue;
+        if (pid >= 0 && gNrm && gNrm[4 * nb + 3] >= 0.5 && Math.round(gNrm[4 * nb + 3]) - 1 !== pid) continue;
+        distRing[nb] = nextR;
+        if (out[nb] > nextCont) out[nb] = nextCont;
+        if (nextR < farBandPx) queue.push(nb);
+      }
     }
   }
   return out;
@@ -112,24 +234,46 @@ export function backProjectView(
   gSize: number,
   comp: ArrayLike<number>,
   compSize: number,
-  opts: { detail?: number; minCos?: number; frameMargin?: number; softKernel?: boolean } = {},
+  opts: {
+    detail?: number;
+    minCos?: number;
+    frameMargin?: number;
+    softKernel?: boolean;
+    gNrm?: ArrayLike<number>;
+    depthRel?: number;
+    depthAbs?: number;
+    zBiasAbs?: number;
+    zBiasRel?: number;
+    silhouetteBandPx?: number;
+  } = {},
 ): ProjectedAtlasView {
   const detail = opts.detail ?? 1, minCos = opts.minCos ?? 0.08, margin = opts.frameMargin ?? 0;
   const softKernel = opts.softKernel ?? false;
+  const gNrm = opts.gNrm;
+  const zBiasAbs = opts.zBiasAbs ?? 0.025;
+  const zBiasRel = opts.zBiasRel ?? 0.015;
   const cam = makeCamera(spec);
   const lens = cam.projectionMatrix.elements[5] || 1;
   const vp = new THREE.Matrix4().multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse).elements;
   const cx = spec.position[0], cy = spec.position[1], cz = spec.position[2];
-  const dCont = depthContinuity(gPos, gSize, gSize);
+  const dCont = depthContinuity(gPos, gSize, gSize, { depthRel: opts.depthRel, depthAbs: opts.depthAbs, gNrm });
+  const silCont = silhouetteContinuity(gPos, gSize, gSize, {
+    depthRel: opts.depthRel,
+    depthAbs: opts.depthAbs,
+    gNrm,
+    farBandPx: opts.silhouetteBandPx,
+  });
 
   const N = atlasSize * atlasSize;
   const rgba = new Uint8ClampedArray(N * 4);
   const weight = new Float32Array(N);
+  const continuity = new Float32Array(N);
   const ndcLimit = 0.999 - 2 * margin;
 
   for (let k = 0; k < coveredIdx.length; k++) {
     const p = coveredIdx[k], p4 = 4 * p;
     const wx = texelPos[p4], wy = texelPos[p4 + 1], wz = texelPos[p4 + 2];
+    const texelPart = texelPos[p4 + 3] >= 0.5 ? Math.round(texelPos[p4 + 3]) - 1 : -1;
     const cw = vp[3] * wx + vp[7] * wy + vp[11] * wz + vp[15];
     if (cw <= 0.05) continue;
     const ndcX = (vp[0] * wx + vp[4] * wy + vp[8] * wz + vp[12]) / cw;
@@ -149,17 +293,25 @@ export function backProjectView(
     const gy = Math.min(gSize - 1, Math.max(0, Math.floor(vTop * gSize)));
     const gi = gy * gSize + gx;
     const gd = gPos[4 * gi + 3];
-    if (gd > 0 && dist > gd + 0.025 + 0.015 * dist) continue;   // occluded by nearer geometry
+    if (gd > 0 && dist > gd + zBiasAbs + zBiasRel * dist) continue;   // occluded by nearer geometry
+    if (gNrm && gNrm[4 * gi + 3] >= 0.5) {
+      if (texelPart >= 0) {
+        const viewPart = Math.round(gNrm[4 * gi + 3]) - 1;
+        if (viewPart !== texelPart) continue;  // view pixel belongs to another part (e.g. bolt over flange)
+      }
+      const ndot = texelNrm[p4] * gNrm[4 * gi] + texelNrm[p4 + 1] * gNrm[4 * gi + 1] + texelNrm[p4 + 2] * gNrm[4 * gi + 2];
+      if (ndot < 0.35) continue;  // perpendicular same-part rib/boss/bore-rim occlusion
+    }
 
     // Bilinear sample from premultiplied `comp` (top-down), or tangent-plane bilateral soft attention kernel (`softKernel`).
     const fx = Math.min(compSize - 1, Math.max(0, u * compSize - 0.5));
     const fy = Math.min(compSize - 1, Math.max(0, vTop * compSize - 0.5));
     if (softKernel) {
       const cxPx = Math.round(fx), cyPx = Math.round(fy);
-      const planeTau = 0.018 + 0.012 * dist;
-      const depthTau = 0.03 * dist + 0.02;
+      const planeTau = Math.min(0.018 + 0.012 * dist, zBiasAbs * 2.5 + zBiasRel * dist * 2.0);
+      const depthTau = (opts.depthRel ?? 0.03) * dist + (opts.depthAbs ?? 0.02);
       const nx = texelNrm[p4], ny = texelNrm[p4 + 1], nz = texelNrm[p4 + 2];
-      let sr = 0, sg = 0, sb = 0, sw = 0, sCont = 0, maxA = 0;
+      let sr = 0, sg = 0, sb = 0, sw = 0, sCont = 0, sSilCont = 0, maxA = 0;
       for (let ky = -1; ky <= 1; ky++) {
         const py = cyPx + ky;
         if (py < 0 || py >= compSize) continue;
@@ -173,7 +325,15 @@ export function backProjectView(
           const gxTap = Math.min(gSize - 1, Math.max(0, Math.floor(((px + 0.5) / compSize) * gSize)));
           const gTap = gyTap * gSize + gxTap;
           const td = gPos[4 * gTap + 3];
-          if (td > 0 && dist > td + 0.03 + 0.018 * dist) continue;
+          if (td > 0 && dist > td + zBiasAbs * 1.2 + zBiasRel * 1.2 * dist) continue;
+          if (gNrm && gNrm[4 * gTap + 3] >= 0.5) {
+            if (texelPart >= 0) {
+              const tapPart = Math.round(gNrm[4 * gTap + 3]) - 1;
+              if (tapPart !== texelPart) continue;
+            }
+            const tdot = nx * gNrm[4 * gTap] + ny * gNrm[4 * gTap + 1] + nz * gNrm[4 * gTap + 2];
+            if (tdot < 0.35) continue;
+          }
           let wGeo = 1;
           if (td > 0) {
             const planeDist = Math.abs(nx * (gPos[4 * gTap] - wx) + ny * (gPos[4 * gTap + 1] - wy) + nz * (gPos[4 * gTap + 2] - wz));
@@ -190,6 +350,7 @@ export function backProjectView(
           sg += att * (comp[ci + 1] * invTapA);
           sb += att * (comp[ci + 2] * invTapA);
           sCont += att * (td > 0 ? dCont[gTap] : 0.5);
+          sSilCont += att * (td > 0 ? silCont[gTap] : 0.5);
           sw += att;
           if (ca > maxA) maxA = ca;
         }
@@ -202,6 +363,7 @@ export function backProjectView(
       const rim = Math.min(1, (ndcLimit - Math.max(Math.abs(ndcX), Math.abs(ndcY))) / 0.08, (maxA - 128) / 96);
       const cont = sCont / sw;
       weight[p] = Math.max(1e-5, ((detail * lens * cosv) / Math.max(dist, 0.5)) * cont * Math.max(0.05, rim));
+      continuity[p] = sSilCont / sw;
       continue;
     }
     const x0 = Math.floor(fx), y0 = Math.floor(fy), x1 = Math.min(compSize - 1, x0 + 1), y1 = Math.min(compSize - 1, y0 + 1);
@@ -220,8 +382,9 @@ export function backProjectView(
     const rim = Math.min(1, (ndcLimit - Math.max(Math.abs(ndcX), Math.abs(ndcY))) / 0.08, (a - 128) / 96);
     const cont = gd > 0 ? dCont[gi] : 0.5;
     weight[p] = Math.max(1e-5, (detail * lens * cosv) / Math.max(dist, 0.5) * cont * Math.max(0.05, rim));
+    continuity[p] = gd > 0 ? silCont[gi] : 0.5;
   }
-  return { rgba, weight };
+  return { rgba, weight, continuity };
 }
 
 /** Build horizontal (`right[p] = 1`) and vertical (`down[p] = 1`) continuous same-part surface adjacency masks on the atlas grid. */
@@ -814,23 +977,163 @@ export function softBackprojectPool(
   });
 }
 
+export interface SilhouetteBleedCarveOptions {
+  /** Minimum continuity `[0, 1]` required for a view to count as a clean interior reference (default `0.9`). */
+  cleanContinuity?: number;
+  /** Maximum continuity `[0, 1]` for a view to be treated as near-silhouette and eligible for carving (default `0.85`). */
+  silhouetteContinuity?: number;
+  /** Minimum Euclidean RGB difference (`0..255`) from the clean interior consensus required to carve (default `34`). */
+  rgbThreshold?: number;
+}
+
+export interface SilhouetteBleedCarveResult {
+  views: ProjectedAtlasView[];
+  /** Per-texel mask (`1` where at least one near-silhouette observation was carved to unassigned). */
+  carvedMask: Uint8Array;
+  carvedTexels: number;
+  carvedObservations: number;
+}
+
 /**
- * Pure-array consolidation pipeline over already back-projected views: tangent-flow registration + advection,
- * optional MRF view-label assignment & bilateral soft back-projection pooling, sharpness-weighted gradient assembly,
- * and Screened-Poisson stitch.
+ * InstanceRecon-inspired cross-view free-space / silhouette bleed carving:
+ * For every covered atlas texel observed both cleanly in the interior (`continuity >= cleanContinuity`) by at least
+ * one view and near an occlusion silhouette (`continuity < silhouetteContinuity`) by another view, hard-carves
+ * (`weight = 0`) any near-silhouette observation whose RGB diverges from the clean consensus by more than
+ * `max(rgbThreshold, 1.6 * cleanSpread)`. Clean views and texels with no clean reference are never touched.
+ */
+export function carveSilhouetteBleed(
+  projected: ProjectedAtlasView[],
+  covered: ArrayLike<number>,
+  size: number,
+  opts: SilhouetteBleedCarveOptions = {},
+): SilhouetteBleedCarveResult {
+  const N = size * size;
+  const carvedMask = new Uint8Array(N);
+  if (projected.length < 2) {
+    return { views: projected, carvedMask, carvedTexels: 0, carvedObservations: 0 };
+  }
+  let anyCont = false;
+  for (let v = 0; v < projected.length; v++) {
+    if (projected[v].continuity) { anyCont = true; break; }
+  }
+  if (!anyCont) {
+    return { views: projected, carvedMask, carvedTexels: 0, carvedObservations: 0 };
+  }
+
+  const cleanCont = opts.cleanContinuity ?? 0.9;
+  const silCont = opts.silhouetteContinuity ?? 0.85;
+  const rgbThreshold = opts.rgbThreshold ?? 42;
+
+  const clonedWeights: (Float32Array | null)[] = new Array(projected.length).fill(null);
+  let carvedTexels = 0;
+  let carvedObservations = 0;
+
+  for (let k = 0; k < covered.length; k++) {
+    const p = covered[k];
+    const p4 = 4 * p;
+    let cR = 0, cG = 0, cB = 0, cW = 0, cleanCount = 0;
+    let hasSil = false;
+
+    for (let v = 0; v < projected.length; v++) {
+      const pv = projected[v];
+      const w = pv.weight[p];
+      if (!(w > 0)) continue;
+      const cont = pv.continuity ? pv.continuity[p] : 1;
+      if (cont >= cleanCont) {
+        cR += w * pv.rgba[p4];
+        cG += w * pv.rgba[p4 + 1];
+        cB += w * pv.rgba[p4 + 2];
+        cW += w;
+        cleanCount++;
+      } else if (cont < silCont) {
+        hasSil = true;
+      }
+    }
+    if (cleanCount === 0 || !hasSil || !(cW > 0)) continue;
+
+    const refR = cR / cW, refG = cG / cW, refB = cB / cW;
+    const refLuma = (refR + refG + refB) / 3;
+    let cleanSpread = 0;
+    if (cleanCount >= 2) {
+      for (let v = 0; v < projected.length; v++) {
+        const pv = projected[v];
+        if (!(pv.weight[p] > 0)) continue;
+        const cont = pv.continuity ? pv.continuity[p] : 1;
+        if (cont < cleanCont) continue;
+        const d = Math.hypot(pv.rgba[p4] - refR, pv.rgba[p4 + 1] - refG, pv.rgba[p4 + 2] - refB);
+        if (d > cleanSpread) cleanSpread = d;
+      }
+    }
+    const thr = Math.max(rgbThreshold, cleanSpread * 1.6);
+    const chromaThr = Math.max(22, cleanSpread * 0.9);
+
+    let carvedHere = false;
+    for (let v = 0; v < projected.length; v++) {
+      const pv = projected[v];
+      if (!(pv.weight[p] > 0)) continue;
+      const cont = pv.continuity ? pv.continuity[p] : 1;
+      if (cont >= silCont) continue;
+      const r = pv.rgba[p4], g = pv.rgba[p4 + 1], b = pv.rgba[p4 + 2];
+      const diff = Math.hypot(r - refR, g - refG, b - refB);
+      const luma = (r + g + b) / 3;
+      const chromaDiff = Math.hypot(
+        (r - luma) - (refR - refLuma),
+        (g - luma) - (refG - refLuma),
+        (b - luma) - (refB - refLuma),
+      );
+      if (diff > thr || (chromaDiff > chromaThr && diff > Math.min(thr, 30))) {
+        let wBuf = clonedWeights[v];
+        if (!wBuf) {
+          wBuf = new Float32Array(pv.weight);
+          clonedWeights[v] = wBuf;
+        }
+        wBuf[p] = 0;
+        carvedHere = true;
+        carvedObservations++;
+      }
+    }
+    if (carvedHere) {
+      carvedMask[p] = 1;
+      carvedTexels++;
+    }
+  }
+
+  if (carvedObservations === 0) {
+    return { views: projected, carvedMask, carvedTexels: 0, carvedObservations: 0 };
+  }
+  const views = projected.map((pv, v) =>
+    clonedWeights[v] ? { rgba: pv.rgba, weight: clonedWeights[v]!, continuity: pv.continuity } : pv,
+  );
+  return { views, carvedMask, carvedTexels, carvedObservations };
+}
+
+/**
+ * Pure-array consolidation pipeline over already back-projected views: optional cross-view silhouette bleed carving,
+ * tangent-flow registration + advection, optional MRF view-label assignment & bilateral soft back-projection pooling,
+ * sharpness-weighted gradient assembly, and Screened-Poisson stitch.
  */
 export function consolidateProjectedViews(
   projected: ProjectedAtlasView[],
   pos: ArrayLike<number>,
   nrm: ArrayLike<number>,
   size: number,
-  opts: { flow?: boolean; maxShift?: number; lambda?: number; qualityRatio?: number; mrf?: boolean; mrfSmooth?: number; softBackproject?: boolean } = {},
+  opts: {
+    flow?: boolean;
+    maxShift?: number;
+    lambda?: number;
+    qualityRatio?: number;
+    mrf?: boolean;
+    mrfSmooth?: number;
+    softBackproject?: boolean;
+    carveBleed?: boolean;
+  } = {},
 ) {
   const useFlow = opts.flow !== false, maxShift = opts.maxShift ?? 3.0, lambda = opts.lambda ?? 0.02, ratio = opts.qualityRatio ?? 0.4;
   const useMrf = opts.mrf !== false;
   const useSoft = opts.softBackproject ?? false;
+  const useCarve = opts.carveBleed !== false;
   const N = size * size;
-  const links = surfaceLinks(pos, nrm, size);
+  const links = stage('consolidate.links', () => surfaceLinks(pos, nrm, size));
 
   // 1. Reproduce the hard sequential/parallel winner atlas (`PROJECT_FRAG`'s `old.a >= ratio * q` rule) to record `owner` and `before` seam score.
   const hardRgba = new Uint8ClampedArray(N * 4);
@@ -850,14 +1153,20 @@ export function consolidateProjectedViews(
   }
   const before = seamMetric(hardRgba, owner, links, size);
 
+  // 1.5 Cross-view free-space / silhouette bleed carving before tangent flow, MRF labeling, and Poisson stitching.
+  const carved = useCarve
+    ? stage('consolidate.carveBleed', () => carveSilhouetteBleed(projected, links.covered, size))
+    : { views: projected, carvedMask: new Uint8Array(N), carvedTexels: 0, carvedObservations: 0 };
+  const working = carved.views;
+
   // 2. Register overlapping views via high-pass tangent flow first so all views share a structurally aligned UV frame.
   const sumRgbInit = new Float32Array(N * 3), sumWInit = new Float32Array(N);
   const refMean = new Float32Array(N * 3);
   let flowAdvected = 0;
   let aligned: ProjectedAtlasView[] = [];
 
-  for (let v = 0; v < projected.length; v++) {
-    const pv = projected[v];
+  for (let v = 0; v < working.length; v++) {
+    const pv = working[v];
     let rgba = pv.rgba;
     if (useFlow && v > 0) {
       for (let k = 0; k < links.covered.length; k++) {
@@ -868,11 +1177,11 @@ export function consolidateProjectedViews(
           refMean[3 * p + 2] = sumRgbInit[3 * p + 2] / sumWInit[p];
         }
       }
-      const reg = registerAndAdvectView(pv, refMean, sumWInit, links, size, maxShift);
+      const reg = stage('consolidate.register', () => registerAndAdvectView(pv, refMean, sumWInit, links, size, maxShift));
       rgba = reg.rgba;
       if (reg.moved) flowAdvected++;
     }
-    aligned.push({ rgba, weight: pv.weight });
+    aligned.push({ rgba, weight: pv.weight, continuity: pv.continuity });
     for (let k = 0; k < links.covered.length; k++) {
       const p = links.covered[k], w = pv.weight[p];
       if (!(w > 0)) continue;
@@ -891,7 +1200,7 @@ export function consolidateProjectedViews(
   let mrfOwner: Int16Array | undefined;
   let mrfBefore: SeamScore | undefined;
   if (useMrf) {
-    mrfOwner = solveMrfViewLabels(aligned, links, size, { smooth: opts.mrfSmooth ?? 0.35 });
+    mrfOwner = stage('consolidate.mrf', () => solveMrfViewLabels(aligned, links, size, { smooth: opts.mrfSmooth ?? 0.35 }));
     const mrfHard = new Uint8ClampedArray(N * 4);
     for (let k = 0; k < links.covered.length; k++) {
       const p = links.covered[k], lv = mrfOwner[p];
@@ -962,10 +1271,23 @@ export function consolidateProjectedViews(
     }
   }
 
-  const stitched = poissonStitch(dataRgb, sumW, gx, gy, links, size, lambda);
+  const stitched = stage('consolidate.poisson', () => poissonStitch(dataRgb, sumW, gx, gy, links, size, lambda));
   const seamOwner = mrfOwner ?? owner;
   const after = seamMetric(stitched, owner, links, size);
-  return { hardRgba, stitched, owner, seamOwner, mrfBefore, links, before, after, flowAdvected };
+  return {
+    hardRgba,
+    stitched,
+    owner,
+    seamOwner,
+    mrfBefore,
+    links,
+    before,
+    after,
+    flowAdvected,
+    carvedMask: carved.carvedMask,
+    carvedTexels: carved.carvedTexels,
+    carvedObservations: carved.carvedObservations,
+  };
 }
 
 /** Dilate an RGBA8 map a few cells into empty (`alpha = 0`) UV gutters so bilinear upsampling never pulls neutral gutter bytes onto island rims. */
@@ -1007,28 +1329,64 @@ export function consolidateViews(
   const t0 = performance.now();
   const size = Math.min(engine.atlas.size, opts.size ?? 1024);
   const depthSize = Math.min(engine.size, opts.depthSize ?? 512);
-  const { pos, nrm } = engine.atlas.texelGeometry(size);
+  const { pos, nrm } = stage('consolidate.texelGeometry', () => engine.atlas.texelGeometry(size));
   const covered: number[] = [];
   for (let i = 0; i < size * size; i++) if (nrm[4 * i + 3] > 0.5) covered.push(i);
   const coveredIdx = Int32Array.from(covered);
 
   const dropSet = opts.dropViews?.length ? new Set(opts.dropViews) : null;
+  const dropPartsByView = new Map<number, Set<number>>();
+  if (opts.dropViewParts?.length) {
+    for (const dp of opts.dropViewParts) {
+      let s = dropPartsByView.get(dp.view);
+      if (!s) { s = new Set(); dropPartsByView.set(dp.view, s); }
+      s.add(dp.part);
+    }
+  }
+  const depthCfg = projectionDepthConfig(engine.level);
+  const ceilingMinCos = opts.ceilingMinCos ?? 0;
   const depthRt = floatTarget(depthSize, depthSize, { count: 3, depth: true });
   const projected: ProjectedAtlasView[] = [];
   try {
     for (let idx = 0; idx < views.length; idx++) {
       const v = views[idx];
       if (!v.comp?.length) continue;
-      engine.views.renderGeometry(makeCamera(v.spec), depthRt);
-      const gPos = engine.gpu.readF32(depthRt, 0, true);
-      const pv = backProjectView(pos, nrm, size, coveredIdx, v.spec, gPos, depthSize, v.comp, engine.size, {
+      const { gPos, gNrm } = stage('consolidate.viewGeometry', () => {
+        engine.views.renderGeometry(makeCamera(v.spec), depthRt);
+        return { gPos: engine.gpu.readF32(depthRt, 0, true), gNrm: engine.gpu.readF32(depthRt, 1, true) };
+      });
+      const pv = stage('consolidate.backProject', () => backProjectView(pos, nrm, size, coveredIdx, v.spec, gPos, depthSize, v.comp, engine.size, {
         detail: v.detail ?? 1,
         minCos: opts.minCos ?? engine.options.minCos,
         frameMargin: opts.frameMargin ?? engine.options.frameMargin,
         softKernel: opts.softBackproject,
-      });
+        gNrm,
+        depthRel: depthCfg.consDepthRel,
+        depthAbs: depthCfg.consDepthAbs,
+        zBiasAbs: depthCfg.consZBiasAbs,
+        zBiasRel: depthCfg.consZBiasRel,
+      }));
       if (dropSet?.has(idx)) {
         for (let i = 0; i < pv.weight.length; i++) pv.weight[i] *= 0.05;
+      }
+      const badParts = dropPartsByView.get(idx);
+      if (badParts || ceilingMinCos > 0) {
+        const [cx, cy, cz] = v.spec.position;
+        for (let k = 0; k < coveredIdx.length; k++) {
+          const i = coveredIdx[k];
+          if (!(pv.weight[i] > 0)) continue;
+          const i4 = 4 * i;
+          if (badParts) {
+            const part = Math.max(0, Math.round(pos[i4 + 3]) - 1);
+            if (badParts.has(part)) { pv.weight[i] *= 0.02; continue; }
+          }
+          if (ceilingMinCos > 0 && nrm[i4 + 1] < -0.6) {
+            const dx = cx - pos[i4], dy = cy - pos[i4 + 1], dz = cz - pos[i4 + 2];
+            const dist = Math.hypot(dx, dy, dz) || 1;
+            const c = Math.abs((nrm[i4] * dx + nrm[i4 + 1] * dy + nrm[i4 + 2] * dz) / dist);
+            if (c < ceilingMinCos) pv.weight[i] *= 0.02;
+          }
+        }
       }
       projected.push(pv);
     }
@@ -1041,20 +1399,22 @@ export function consolidateViews(
     return { size, views: projected.length, flowAdvected: 0, before: zero, after: zero, seconds: (performance.now() - t0) / 1000 };
   }
 
-  const c = consolidateProjectedViews(projected, pos, nrm, size, {
+  const c = stage('consolidate.solve', () => consolidateProjectedViews(projected, pos, nrm, size, {
     flow: opts.flow,
     maxShift: opts.maxShift,
     lambda: opts.lambda,
     mrf: opts.mrf,
     mrfSmooth: opts.mrfSmooth,
     softBackproject: opts.softBackproject,
+    carveBleed: opts.carveBleed,
     qualityRatio: engine.options.qualityRatio,
-  });
+  }));
 
+  stage('consolidate.apply', () => {
   if (size >= engine.atlas.size) {
     engine.atlas.updatePaint(dilateGutter(c.stitched, size, 3), size);
   } else {
-    // Preserve 100% of native 4K/8K detail inside views via signed offset `stitched - current`, and blend `stitched` across 1-cell view-boundary ribbons!
+    // Preserve 100% of native 4K/8K detail inside views via signed offset `stitched - current`, and blend `stitched` across 1-cell view-boundary ribbons & carved bleed texels!
     const current = engine.atlas.readBytes([0.5, 0.5, 0.5], size, true).data;
     const delta = new Uint8ClampedArray(size * size * 4);
     const paint = dilateGutter(c.stitched, size, 3);
@@ -1068,23 +1428,27 @@ export function consolidateViews(
         }
         delta[4 * i + 3] = 255;
         const own = c.owner[i];
-        let onSeam = false;
-        for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
-          const nx = x + dx, ny = y + dy;
-          if (nx < 0 || ny < 0 || nx >= size || ny >= size) continue;
-          const j = ny * size + nx;
-          if (c.owner[j] >= 0 && c.owner[j] !== own && c.links.part[j] === c.links.part[i]) { onSeam = true; break; }
+        let onSeam = c.carvedMask[i] === 1;
+        if (!onSeam) {
+          for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+            const nx = x + dx, ny = y + dy;
+            if (nx < 0 || ny < 0 || nx >= size || ny >= size) continue;
+            const j = ny * size + nx;
+            if (c.owner[j] >= 0 && c.owner[j] !== own && c.links.part[j] === c.links.part[i]) { onSeam = true; break; }
+          }
         }
         paint[4 * i + 3] = onSeam ? 255 : 128;
       }
     }
     engine.atlas.applyConsolidation(paint, dilateGutter(delta, size, 3), size, { pos, nrm });
   }
+  });
 
   return {
     size,
     views: projected.length,
     flowAdvected: c.flowAdvected,
+    ...(c.carvedTexels ? { carvedTexels: c.carvedTexels, carvedObservations: c.carvedObservations } : {}),
     before: c.before,
     ...(c.mrfBefore ? { mrfBefore: c.mrfBefore } : {}),
     after: c.after,

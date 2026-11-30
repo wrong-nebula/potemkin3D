@@ -1,0 +1,34 @@
+{
+  "level": "samples/riad.glb",
+  "lighting": "overcast",
+  "atlas": 4096,
+  "area": [-6.2, 0, -6.2, 6.2, 3.5, 6.2],
+  "wording": "photo",
+  "style": "a restored historic Moroccan riad courtyard in Fez, empty and impeccably crafted: hand-cut glazed zellige mosaic dado tilework in vivid cobalt blue, deep emerald green, saffron gold and ivory white with crisp glossy tile bevels; intricate ivory-white carved gypsum stucco (gebs) friezes and spandrels above the horseshoe arches; warm rose-terracotta and pale saffron polished tadelakt lime plaster upper walls; slender carved marble and plaster arcade columns with dark Atlas cedar capitals; monumental dark carved Atlas cedar double doors and upper gallery balustrades inlaid with aged brass studwork; a central octagonal white Carrara marble fountain lined with deep emerald-green zellige tiles and clear still turquoise water; sloped emerald-green glazed Moroccan terracotta roof tile eaves (qarmoud)",
+  "roofStyle": "emerald-green glazed Moroccan terracotta barrel roof tiles (qarmoud) in neat overlapping rows with subtle ceramic gloss variation",
+  "floorStyle": "hand-laid Moroccan courtyard zellige and terracotta tile paving: warm unglazed terracotta geometric tiles framed by cobalt-blue, emerald-green and ivory glazed ceramic mosaic star borders with fine pale mortar joints",
+  "setting": {
+    "place": "a historic Moroccan riad courtyard in Fez",
+    "carriers": "Walls, columns, arches, spandrels, dadoes, friezes, doors and fountain rims",
+    "details": "geometric zellige tilework, carved stucco arabesque relief, polished tadelakt lime plaster, carved cedar woodwork and inlaid brass studs",
+    "additions": [
+      "people",
+      "plants",
+      "orange trees",
+      "potted plants",
+      "lanterns",
+      "rugs",
+      "carpets",
+      "cushions",
+      "furniture",
+      "tables",
+      "chairs",
+      "signs",
+      "birds"
+    ],
+    "materials": "glazed zellige ceramic tiles, carved white gypsum stucco, warm rose-terracotta tadelakt plaster, white Carrara marble or dark Atlas cedar wood",
+    "fill": "continuing its exact zellige tile pattern, carved stucco frieze or polished tadelakt plaster at the same scale and colour",
+    "ground": "bare geometric terracotta and zellige tile paving",
+    "light": "soft, even overcast courtyard daylight from the open sky above, with no cast shadows and no sunlit patches"
+  }
+}

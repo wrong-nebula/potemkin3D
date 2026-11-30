@@ -10,10 +10,10 @@ export class AutomationError extends Error {
 }
 export function redact(value) {
   let text = typeof value === 'string' ? value : JSON.stringify(value);
-  for (const key of [process.env.FAL_KEY, process.env.GITHUB_TOKEN, process.env.GH_TOKEN, ROOT, os.homedir()]) {
+  for (const key of [process.env.FAL_KEY, process.env.OPENROUTER_API_KEY, process.env.GITHUB_TOKEN, process.env.GH_TOKEN, ROOT, os.homedir()]) {
     if (key) text = text.split(key).join(key === ROOT ? '[project]' : key === os.homedir() ? '[home]' : '[redacted]');
   }
-  return text.replace(/\b(?:gh[pousr]_[A-Za-z0-9_]+|sk-(?:proj-)?[A-Za-z0-9_-]{20,})\b/g,'[redacted]');
+  return text.replace(/\b(?:gh[pousr]_[A-Za-z0-9_]+|sk-(?:or-v1-|proj-)?[A-Za-z0-9_-]{20,})\b/g,'[redacted]');
 }
 export function errorInfo(error) {
   if (error.name === 'ZodError') return { code:'INVALID_INPUT', message:'Input does not match the command schema',

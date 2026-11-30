@@ -65,10 +65,10 @@ export class SkyDome {
   /** Add the clean sky pixels (well away from geometry) of a composited view image. */
   addView(spec: ViewSpec, image: Uint8ClampedArray, geometry: Uint8Array, size: number, margin = 48) {
     const cam = makeCamera(spec);
-    const inv = cam.projectionMatrixInverse;
-    const rot = new THREE.Matrix4().extractRotation(cam.matrixWorld);
+    const inv = cam.projectionMatrixInverse.elements;
+    const rot = new THREE.Matrix4().extractRotation(cam.matrixWorld).elements;
     const dist = distanceTo(geometry, size, size);
-    const v = new THREE.Vector3();
+    // Vector3.set(...).applyMatrix4(inv).applyMatrix4(rot).normalize(), written out with the same arithmetic
     for (let y = 0; y < size; y += 2) {
       for (let x = 0; x < size; x += 2) {
         const i = y * size + x;
@@ -76,8 +76,19 @@ export class SkyDome {
         // not painted in this view: a prop's view (core/proppass.ts) paints the prop alone and leaves the rest transparent black,
         // and sixty of those among a run's views turned its sky black when the run was loaded again
         if (!image[4 * i + 3] && !image[4 * i] && !image[4 * i + 1] && !image[4 * i + 2]) continue;
-        v.set(((x + 0.5) / size) * 2 - 1, 1 - ((y + 0.5) / size) * 2, 0.5).applyMatrix4(inv).applyMatrix4(rot).normalize();
-        const e = Math.asin(Math.max(-1, Math.min(1, v.y)));
+        let vx = ((x + 0.5) / size) * 2 - 1, vy = 1 - ((y + 0.5) / size) * 2, vz = 0.5;
+        let w = 1 / (inv[3] * vx + inv[7] * vy + inv[11] * vz + inv[15]);
+        let ux = (inv[0] * vx + inv[4] * vy + inv[8] * vz + inv[12]) * w;
+        let uy = (inv[1] * vx + inv[5] * vy + inv[9] * vz + inv[13]) * w;
+        let uz = (inv[2] * vx + inv[6] * vy + inv[10] * vz + inv[14]) * w;
+        w = 1 / (rot[3] * ux + rot[7] * uy + rot[11] * uz + rot[15]);
+        vx = (rot[0] * ux + rot[4] * uy + rot[8] * uz + rot[12]) * w;
+        vy = (rot[1] * ux + rot[5] * uy + rot[9] * uz + rot[13]) * w;
+        vz = (rot[2] * ux + rot[6] * uy + rot[10] * uz + rot[14]) * w;
+        const len = Math.sqrt(vx * vx + vy * vy + vz * vz) || 1;
+        ux = vx * (1 / len); uy = vy * (1 / len); uz = vz * (1 / len);
+        void ux; void uz;
+        const e = Math.asin(Math.max(-1, Math.min(1, uy)));
         if (e < LO) continue;   // near the horizon models paint distant land, not sky
         const b = Math.round(((e - LO) / (HI - LO)) * (BINS - 1));
         if (b >= BINS) continue;

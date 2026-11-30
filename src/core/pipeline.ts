@@ -2,14 +2,39 @@
 import * as THREE from 'three';
 import { detailOf, GEOMETRY_MODEL, MODELS, priceOf, prompts, type EditModel, type PromptContext, type PromptSetting } from '../providers/models';
 import { runGeometry } from '../providers/fal';
-import { isLocalRoute, mergeProviderOptions, routeEdit, type LocalBackend, type ProviderFallback, type ProviderKind, type ProviderOptions } from '../providers/router';
+import { hasFalAccess, isLocalRoute, mergeProviderOptions, routeEdit, type LocalBackend, type ProviderFallback, type ProviderKind, type ProviderOptions, type ResolvedProvider } from '../providers/router';
 import { loadSegmenter } from '../providers/sam';
+import {
+  buildCleanupCandidates,
+  buildPartOrientBuckets,
+  cleanAutoregressiveReprojectionState,
+  computeHeroToneStats,
+  findUnpaintedGrazingTargets,
+  scoreCleanupCandidate,
+  shouldUseSingleImageLock,
+  stabilizeAutoregressiveTone,
+  stabilizeAutoregressiveToneByPart,
+  updateHeroToneBank,
+  type HeroToneBank,
+  type HeroToneStats,
+} from './avm';
 import { colorCorrect, dilate, editMask, featherComposite, fraction, keepOnly, maskImage, masksFromState, paintedFromState, untouched,
   type ViewMasks } from './composite';
+import { projectionDepthConfig, type ProjectionDepthConfig } from './atlas';
+import { heroTurnaroundPrompt, packGrid2x2, splitGrid2x2 } from './hero-sheet';
+import { preAlignGeneratedView, type PreAlignOptions } from './pre-align';
+import {
+  evaluateViewDecisionGate,
+  updatePartAppearanceBank,
+  type DecisionGateOptions,
+  type PartAppearanceBank,
+  type VlmJudgeFn,
+} from './decision-gate';
 import type { Engine } from './engine';
 import { checkView, GRID, viewFaces, type Planes, type Segment, type ViewFaces } from './fidelity';
 import { bitmapToRGBA, resizeRGBA, toDataUrl } from './image';
 import { paintability } from './paintability';
+import { stage, stageAsync } from './profile';
 import { defectMap, fullDetail } from './defects';
 import { conditionStateWithWear } from './finish';
 import { DEFAULT_PLAN, FLOOR_BAND, cellDensity, holeLookViews, holeTargets, holeViews, lookViews, pixelsPerMetre, plan as makePlan, samplePlayerPoints, surfaceOf, type Plan, type PlanOptions } from './planner';
@@ -17,7 +42,7 @@ import { nameParts } from './naming';
 import { classifyView, describeView } from './semantics';
 import { cellWeights } from './surface-weights';
 import { swatchSheet, wantsSwatches } from './swatches';
-import { makeCamera, ViewRenderer, type ViewSpec } from './views';
+import { makeCamera, viewDirection, ViewRenderer, type ViewSpec } from './views';
 
 export interface PipelineOptions {
   /** The look, as materials only: anything named here (a fountain, a stall) gets painted onto walls. */
@@ -109,7 +134,7 @@ export interface PipelineOptions {
    * already named.
    */
   nameParts: boolean;
-  /** Primary inference route per job: 'fal' (cloud default), 'local' ($0 local endpoint), or 'auto' (local if reachable, else fal). */
+  /** Primary inference route per job: 'fal' (cloud default), 'openrouter' (native OpenRouter API), 'local' ($0 local endpoint), or 'auto'. */
   provider?: ProviderKind;
   /** Fallback route when the primary provider fails or is unreachable ('none' by default so local runs stay offline/free). */
   providerFallback?: ProviderFallback;
@@ -123,11 +148,51 @@ export interface PipelineOptions {
   localWorkflow?: Record<string, unknown>;
   /** Route diminishing-return tail views (`plan.budget.localModelTailViews`) to local while keeping hero views on cloud. */
   localTail?: boolean;
+  /** Optional explicit OpenRouter image model slug override (e.g. 'bytedance-seed/seedream-5-5'). */
+  openrouterModel?: string;
+  /** Optional explicit OpenRouter vision-language model slug for part naming. */
+  openrouterVisionModel?: string;
+  /** Optional OpenRouter API base URL override. */
+  openrouterUrl?: string;
+  /** Optional bring-your-own OpenRouter API key (blank uses server-side `/api/openrouter/*` proxy). */
+  openrouterKey?: string;
   /**
    * Condition unpainted clay creases/ridges with subtle signed-curvature cavity grime and arris wear cues and ground
    * prompts accordingly (`src/core/finish.ts`); automatically bypassed when `diffuse` (pure albedo) is enabled.
    */
   wearConditioning?: boolean;
+  /**
+   * Enforce strict single-image pixel lock (`image_urls.length === 1`) on follow-up views that already contain 3D
+   * reprojected paint from earlier views (`core/avm.ts`). Preserves FLUX 3 Klein's 0.98–0.99 IoU alignment while
+   * propagating brick scale and tone through the partially-painted 3D render. Defaults to `true` when
+   * `plan.autoregressive` is enabled.
+   */
+  singleImageLock?: boolean;
+  /**
+   * Max extra views for the AVM pose-ranked co-visibility cleanup pass targeting the largest remaining unpainted or
+   * grazing-angle surfaces (e.g. under stair landings, recessed reveals). Skips automatically when already clean.
+   */
+  covisCleanup?: number;
+  /**
+   * Enable the 4-layer Per-View Decision Gate (`core/decision-gate.ts`) before `engine.paint()`: checks 3D silhouette
+   * edge recall, cross-part material bleed against `PartAppearanceBank`, depth-silhouette edge guarding, oblique
+   * ceiling suppression, and optional VLM Judge (`vlmJudge`). Defaults to `true` when `plan.autoregressive` is on.
+   */
+  decisionGate?: boolean;
+  /** Guard radius (px at 1024) stripped along 3D depth-silhouette edges when `decisionGate` is active (default `4`). */
+  silhouetteGuardPx?: number;
+  /** Adaptive RGB-disagreement far-side silhouette bleed band (px at 1024, default `8`; `0` disables). */
+  silhouetteBleedBandPx?: number;
+  /** Minimum viewing cosine for projecting onto downward-facing ceilings/soffits (`ny < -0.6`, default `0.38`). */
+  ceilingMinCos?: number;
+  /** Optional VLM pairwise `[3D Clay/State | Generated]` decision judge callback. */
+  vlmJudge?: VlmJudgeFn;
+  /**
+   * Enable per-view local edge-guided pre-alignment (`core/pre-align.ts`) before compositing & atlas projection,
+   * snapping subtle 2–6 px generator micro-shifts onto exact 3D silhouettes (bolts, flange grooves, ribs, trim).
+   * Defaults to `true` in `--mode object`, `false` for architectural levels unless opted in.
+   */
+  preAlign?: boolean | PreAlignOptions;
 }
 
 export const DEFAULT_PIPELINE: PipelineOptions = {
@@ -148,8 +213,8 @@ export interface ViewRecord {
   wave: number;
   spec: ViewSpec;
   model: string;
-  /** Which inference backend actually painted this view ('fal' or 'local'). */
-  provider?: 'fal' | 'local';
+  /** Which inference backend actually painted this view ('fal', 'openrouter', or 'local'). */
+  provider?: ResolvedProvider;
   first: boolean;
   unknownFraction: number;
   /** The prompt text sent with this view. */
@@ -211,8 +276,22 @@ export interface RunRecord {
   /** Paint3D-style UV-space inpainting + intrinsic delighting & importance-gated sharpening (core/uv-refine.ts). */
   uvRefined?: { size: number; delight?: number; sharpen?: number; importanceGate?: number; unpaintedBefore: number; unpaintedAfter: number;
     bakedShadingBefore: import('./uv-refine').BakedShadingScore; bakedShadingAfter: import('./uv-refine').BakedShadingScore };
+  /** AVM pose-ranked co-visibility cleanup summary (core/avm.ts). */
+  covisCleanup?: CovisCleanupSummary;
   /** Normal and roughness maps made for this run's texture (core/pbr.ts). */
   pbr?: import('./pbr').PbrMetadata;
+}
+
+export interface CovisCleanupSummary {
+  viewsAdded: number;
+  paintedBefore: number;
+  paintedAfter: number;
+  grazingBefore: number;
+  grazingAfter: number;
+  meanPoseCoVisibility: number;
+  cost: number;
+  candidatesEvaluated: number;
+  cameras?: { position: [number, number, number]; target: [number, number, number]; fov: number; deficitShare: number; poseCoVisibility: number }[];
 }
 
 export type PipelineEvent =
@@ -259,6 +338,14 @@ export interface PreparedView {
   faces: ViewFaces;
   /** Per pixel, the cosine between the surface normal and the direction to the camera (0 off the level). */
   cos: Float32Array;
+  /** Per pixel camera distance (m) for silhouette-guarded autoregressive reprojection cleaning. */
+  depth?: Float32Array;
+  /** Per pixel world normal + part label (`a - 1`) for decision-gate silhouette & bleed verification. */
+  nrm?: Float32Array;
+  /** Per pixel encoded `(partId << 2) | orientation` bucket for part-aware autoregressive tone stabilization. */
+  partBuckets?: Uint16Array;
+  /** Scene part names for decision-gate diagnostics & VLM judge prompts. */
+  labels?: string[];
   /** Share of the frame this view can turn into texture: level not painted yet, seen at a usable angle. */
   fresh: number;
   edit: Uint8Array;
@@ -279,16 +366,21 @@ export interface PreparedView {
  */
 export function prepareView(engine: Engine, spec: ViewSpec, o: PipelineOptions, startOfRun: boolean,
   roofsByPass = false, cap?: number): PreparedView {
+  return stage('view.prepare', () => prepareViewNow(engine, spec, o, startOfRun, roofsByPass, cap));
+}
+
+function prepareViewNow(engine: Engine, spec: ViewSpec, o: PipelineOptions, startOfRun: boolean,
+  roofsByPass = false, cap?: number): PreparedView {
   const first = MODELS[o.firstModel], fill = MODELS[o.fillModel], hole = MODELS[o.holeModel ?? o.fillModel];
   if (!first || !fill || !hole) throw new Error(`unknown model ${!first ? o.firstModel : !fill ? o.fillModel : o.holeModel}`);
   const S = engine.size;
   // hole views keep everything painted, however poor, so the model sees it as it is
-  const { state, mask, clay } = engine.renderView(spec, spec.kind === 'fill' ? 0 : undefined, spec.kind === 'clean' ? cap : undefined);
-  const { pos, nrm } = engine.readGeometry();
+  const { state, mask, clay } = stage('view.render', () => engine.renderView(spec, spec.kind === 'fill' ? 0 : undefined, spec.kind === 'clean' ? cap : undefined));
+  const { pos, nrm } = stage('view.readGeometry', () => engine.readGeometry());
   const labels = engine.level.labels;
   // the ground roofs are judged against: the play area's floor when the level says where players are (a loft's
   // neighbours reach far below it), else the lowest point of the level
-  const cls = classifyView(nrm, pos, labels, (engine.level.playArea ?? engine.level.bounds).min.y, !engine.level.shapes);
+  const cls = stage('prep.classify', () => classifyView(nrm, pos, labels, (engine.level.playArea ?? engine.level.bounds).min.y, !engine.level.shapes));
   let masks = masksFromState(mask);
   const geometry = masks.geometry;
   const roofPass = spec.kind === 'roof';
@@ -343,15 +435,16 @@ export function prepareView(engine: Engine, spec: ViewSpec, o: PipelineOptions, 
   // what is unpainted) when what is left wouldn't fill `minFresh` of the frame.
   const skip = fillPass || cleanPass ? fresh < o.minFresh : !isFirst && unknownFraction < 0.03;
   const model = fillPass || cleanPass ? hole : roofPass ? fill : floorPass || isFirst || unknownFraction > o.mostlyNew ? first : fill;
-  const edit = editMask(masks, S, S, Math.round(3 * S / 1024));
+  const edit = stage('prep.editMask', () => editMask(masks, S, S, Math.round(3 * S / 1024)));
   // one shape that holds over 40% of the level's surface is a shell: a whole room or building, floor included
   const shapes = engine.level.shapes;
   const shells = shapes?.map((p) => p.area > 0.4 * engine.level.surfaceArea);
-  const desc = describeView(cls, labels, S, isFirst ? undefined : edit, shells);
+  const desc = stage('prep.describe', () => describeView(cls, labels, S, isFirst ? undefined : edit, shells));
   const prompt: PromptContext = { look: o.style, roofLook: o.roofStyle, parts: desc.parts,
     mode: roofPass ? 'roof' : floorPass ? 'floor' : isFirst ? 'first' : 'fill', floor: engine.level.mode !== 'object' && desc.floorShare > 0.5,
     overcast: !!engine.clay.lighting.overcast, indirect: !!engine.clay.lighting.indirect,
-    ...(engine.level.mode === 'object' ? { object: true } : {}) };
+    ...(engine.level.mode === 'object' ? { object: true } : {}),
+    ...(engine.clay.guideMode === 'semantic-ao' ? { guide: 'semantic-ao' as const } : {}) };
   if (floorPass) {
     let known = 0, all = 0;
     for (let i = 0; i < S * S; i++) { all += geometry[i]; known += geometry[i] & masks.known[i]; }
@@ -382,8 +475,8 @@ export function prepareView(engine: Engine, spec: ViewSpec, o: PipelineOptions, 
     carried.push(...gapNotes(cls.label, unknown, labels, S, 3, 0.004, undefined, 0.3, (l) => big[l]));
   }
   let conditionedState = state;
-  if ((o.wearConditioning ?? true) && !o.diffuse && !roofPass && !floorPass) {
-    const wear = conditionStateWithWear(state, unknown, pos, nrm, S);
+  if ((o.wearConditioning ?? true) && !o.diffuse && !roofPass && !floorPass && engine.clay.guideMode !== 'semantic-ao') {
+    const wear = stage('prep.wear', () => conditionStateWithWear(state, unknown, pos, nrm, S));
     conditionedState = wear.state;
     if (wear.cavityShare >= 0.04 || wear.ridgeShare >= 0.03) {
       prompt.wear = {
@@ -401,7 +494,12 @@ export function prepareView(engine: Engine, spec: ViewSpec, o: PipelineOptions, 
   if (o.wording) prompt.wording = o.wording;
   if (o.setting) prompt.setting = o.setting;
   if ((fillPass || cleanPass) && o.plainFills && !carried.length) prompt.plain = true;   // a note asks for more than bare wall
-  return { spec, clay, state: conditionedState, ...(sent ? { sent, notes: carried } : {}), focus: focusOf(pos, unknown, cos), masks, geometry, faces: viewFaces(pos, nrm, S), cos, fresh, edit, keep, unknownFraction, isFirst, skip, model, prompt };
+  const depth = new Float32Array(S * S);
+  for (let i = 0; i < S * S; i++) depth[i] = pos[4 * i + 3];
+  const partBuckets = stage('prep.buckets', () => buildPartOrientBuckets(nrm, S * S));
+  const focus = stage('prep.focus', () => focusOf(pos, unknown, cos));
+  const faces = stage('prep.faces', () => viewFaces(pos, nrm, S));
+  return { spec, clay, state: conditionedState, ...(sent ? { sent, notes: carried } : {}), focus, masks, geometry, faces, cos, depth, nrm, partBuckets, labels, fresh, edit, keep, unknownFraction, isFirst, skip, model, prompt };
 }
 
 /** Which parts are scenery: over 2% of the level's surface each (walls, floor, ceiling), as the part pass counts them. */
@@ -489,33 +587,215 @@ export function falPlanes(fov: number, signal?: AbortSignal): Planes {
 }
 
 /**
+ * Remove any global warm/cool white-balance cast on discrete `--mode object` views by comparing empty neutral grey
+ * studio background pixels (`!geometry[i]`) of `gen` against `state`. Preserves luminance/exposure while locking
+ * Wave 0 turnaround sheets and Wave 1+ detail passes to the exact same neutral studio white balance.
+ */
+function neutralizeStudioWhiteBalance(
+  gen: Uint8ClampedArray,
+  state: Uint8ClampedArray,
+  geometry: Uint8Array,
+): Uint8ClampedArray {
+  let sR = 0, sG = 0, sB = 0, gR = 0, gG = 0, gB = 0, n = 0;
+  const stride = geometry.length > 65536 ? 7 : 1;
+  for (let i = 0; i < geometry.length; i += stride) {
+    if (geometry[i]) continue;
+    const o = 4 * i;
+    sR += state[o]; sG += state[o + 1]; sB += state[o + 2];
+    gR += gen[o]; gG += gen[o + 1]; gB += gen[o + 2];
+    n++;
+  }
+  if (n < 64) return gen;
+  sR /= n; sG /= n; sB /= n;
+  gR /= n; gG /= n; gB /= n;
+  // Only activate when the rendered studio background is genuinely neutral grey (not blue sky).
+  if (Math.max(Math.abs(sR - sG), Math.abs(sG - sB), Math.abs(sR - sB)) > 4 || sG < 70 || gR < 30 || gG < 30 || gB < 30) {
+    return gen;
+  }
+  const rR = sR / gR, rG = sG / gG, rB = sB / gB;
+  const meanR = (rR + rG + rB) / 3;
+  // Normalize out exposure so we ONLY correct white-balance hue tint (skip if already neutral within 0.5%).
+  const kR = THREE.MathUtils.clamp(rR / meanR, 0.90, 1.10);
+  const kG = THREE.MathUtils.clamp(rG / meanR, 0.90, 1.10);
+  const kB = THREE.MathUtils.clamp(rB / meanR, 0.90, 1.10);
+  if (Math.max(Math.abs(kR - 1), Math.abs(kG - 1), Math.abs(kB - 1)) < 0.005) return gen;
+  const out = new Uint8ClampedArray(gen.length);
+  for (let i = 0; i < gen.length; i += 4) {
+    out[i] = Math.min(255, Math.round(gen[i] * kR));
+    out[i + 1] = Math.min(255, Math.round(gen[i + 1] * kG));
+    out[i + 2] = Math.min(255, Math.round(gen[i + 2] * kB));
+    out[i + 3] = gen[i + 3];
+  }
+  return out;
+}
+
+/**
+ * Composite empty studio background pixels (`!geometry[i]`) back onto `state`'s exact flat neutral studio grey after
+ * alignment and decision-gating. Keeps multi-view `refUrls` and saved view previews free of invented floor gradients,
+ * cast ground shadows, or inter-view backdrop brightness jumps without ever touching projected geometry pixels.
+ */
+function maskStudioBackdrop(
+  gen: Uint8ClampedArray,
+  state: Uint8ClampedArray,
+  geometry: Uint8Array,
+): Uint8ClampedArray {
+  let sR = 0, sG = 0, sB = 0, n = 0;
+  const stride = geometry.length > 65536 ? 13 : 1;
+  for (let i = 0; i < geometry.length; i += stride) {
+    if (geometry[i]) continue;
+    const o = 4 * i;
+    sR += state[o]; sG += state[o + 1]; sB += state[o + 2];
+    n++;
+  }
+  if (n < 32) return gen;
+  sR /= n; sG /= n; sB /= n;
+  if (Math.max(Math.abs(sR - sG), Math.abs(sG - sB), Math.abs(sR - sB)) > 4 || sG < 70) return gen;
+  const out = new Uint8ClampedArray(gen);
+  for (let i = 0; i < geometry.length; i++) {
+    if (geometry[i]) continue;
+    const o = 4 * i;
+    out[o] = state[o];
+    out[o + 1] = state[o + 1];
+    out[o + 2] = state[o + 2];
+    out[o + 3] = 255;
+  }
+  return out;
+}
+
+/**
  * Ask the model for one prepared view and composite its answer next to the known texture. With `check`, faces of
  * the level the model replaced with something else are left out of `comp`; `strict` also leaves out the faces it
  * merged into a neighbour, for a view that will have a second go at them (see core/fidelity.ts).
  */
 export async function generateView(p: PreparedView, size: number, seed: number, feather: number, signal?: AbortSignal, check?: Check,
-  swatchUrl?: string, refUrls?: string[], styleUrls?: string[], providerOpts?: ProviderOptions) {
-  const r = await routeEdit(p.model, {
-    imageUrl: toDataUrl(p.sent ?? p.state, size, size, 'image/jpeg', 0.95), swatchUrl, refUrls, ...(styleUrls?.length ? { styleUrls } : {}),
-    maskUrl: p.model.mask ? toDataUrl(maskImage(p.edit, p.model.mask === 'black'), size, size) : undefined,
+  swatchUrl?: string, refUrls?: string[], styleUrls?: string[], providerOpts?: ProviderOptions,
+  avmOpts?: { cleanReprojection?: boolean; heroTone?: HeroToneStats; heroBank?: HeroToneBank; decisionGate?: DecisionGateOptions; partBank?: PartAppearanceBank; depthCfg?: ProjectionDepthConfig; preAlign?: PreAlignOptions }) {
+  // In autoregressive single-image lock mode, prune isolated 1-px speckles, shallow grazing fringes, and depth-silhouette
+  // bleed pixels on the sent render while keeping `p.state` exact for `featherComposite`.
+  let sentImg = p.sent ?? p.state;
+  let activeMasks = p.masks;
+  if (avmOpts?.cleanReprojection && !p.sent && !p.isFirst) {
+    const cleaned = cleanAutoregressiveReprojectionState(
+      p.state, p.clay, p.masks.known, p.masks.geometry, p.cos, size, size,
+      {
+        depth: p.depth,
+        nrm: p.nrm,
+        ...(avmOpts.depthCfg ? { depthJump: avmOpts.depthCfg.avmDepthJump, minDepthStep: avmOpts.depthCfg.avmMinDepthStep } : {}),
+      },
+    );
+    sentImg = cleaned.sentState;
+    if (cleaned.prunedPixels > 0) {
+      activeMasks = { geometry: p.masks.geometry, known: cleaned.cleanedKnown };
+    }
+  }
+  // Only attach a binary mask when it actually contains both edited and preserved regions (>= 0.2% each),
+  // as required by masked precise-edit APIs such as Ideogram 4.6 (`mask_url`).
+  let maskUrl: string | undefined;
+  if (p.model.mask) {
+    let ones = 0;
+    for (let i = 0; i < p.edit.length; i++) ones += p.edit[i];
+    const minPx = Math.max(16, Math.round(p.edit.length * 0.002));
+    if (ones >= minPx && p.edit.length - ones >= minPx) {
+      maskUrl = toDataUrl(maskImage(p.edit, p.model.mask === 'black'), size, size);
+    }
+  }
+  const imageUrl = stage('view.encodeRequest', () => toDataUrl(sentImg, size, size, 'image/jpeg', 0.95));
+  const r = await stageAsync('view.provider', () => routeEdit(p.model, {
+    imageUrl, swatchUrl, refUrls, ...(styleUrls?.length ? { styleUrls } : {}),
+    maskUrl,
     prompt: p.prompt, seed, size,
-  }, signal, providerOpts);
-  const gen = bitmapToRGBA(r.image, size, size);
+  }, signal, providerOpts));
+  const decoded = stage('view.decode', () => bitmapToRGBA(r.image, size, size));
+  const rawGen = p.prompt.object
+    ? neutralizeStudioWhiteBalance(decoded, p.state, activeMasks.geometry)
+    : decoded;
+  let gen = rawGen;
+  let preAlignSummary: { meanShiftPx: number; maxShiftPx: number; edgeCorrBefore: number; edgeCorrAfter: number; activeCells: number; applied: boolean } | undefined;
+  if (avmOpts?.preAlign && p.spec.kind !== 'floor' && p.spec.kind !== 'roof') {
+    const pa = preAlignGeneratedView({
+      gen: rawGen,
+      clay: p.clay,
+      geometry: activeMasks.geometry,
+      known: p.isFirst ? undefined : activeMasks.known,
+      depth: p.depth,
+      nrm: p.nrm,
+      size,
+      opts: {
+        ...(avmOpts.depthCfg ? { depthJump: avmOpts.depthCfg.gateDepthJump, minDepthStep: avmOpts.depthCfg.gateMinDepthStep } : {}),
+        ...avmOpts.preAlign,
+      },
+    });
+    if (pa.applied) gen = pa.rgba;
+    preAlignSummary = {
+      meanShiftPx: pa.meanShiftPx,
+      maxShiftPx: pa.maxShiftPx,
+      edgeCorrBefore: pa.edgeCorrBefore,
+      edgeCorrAfter: pa.edgeCorrAfter,
+      activeCells: pa.activeCells,
+      applied: pa.applied,
+    };
+  }
   const k = size / 1024;   // pixel radii below are tuned at 1024 px views
-  const corrected = colorCorrect(p.state, gen, p.masks, size, size, { band: 6 * k, blur: Math.round(8 * k), falloff: 120 * k });
-  const comp = featherComposite(p.state, corrected, p.masks, size, size, feather * k);
+  const corrected = stage('view.colorCorrect', () => colorCorrect(p.state, gen, activeMasks, size, size, { band: 6 * k, blur: Math.round(8 * k), falloff: 120 * k }));
   // Whatever the model left as gray clay stays unpainted, so a later view (or the hole pass) gets another go at it.
-  const unknown = p.masks.geometry.map((g, i) => (g && !p.masks.known[i] ? 1 : 0));
-  const leftOver = untouched(p.state, gen, unknown, size, size);
+  const unknown = activeMasks.geometry.map((g, i) => (g && !activeMasks.known[i] ? 1 : 0));
+  // Guard against multi-hop autoregressive exposure/tint drift relative to hero anchor `v0` (part- & orientation-aware when available)
+  let stabilized = corrected;
+  let driftLuma: number | undefined;
+  if (!p.isFirst && p.spec.kind !== 'roof' && p.spec.kind !== 'floor') {
+    if (avmOpts?.heroBank && p.partBuckets) {
+      const stab = stabilizeAutoregressiveToneByPart(corrected, unknown, p.partBuckets, avmOpts.heroBank);
+      stabilized = stab.rgba;
+      driftLuma = stab.driftLuma;
+    } else if (avmOpts?.heroTone) {
+      const stab = stabilizeAutoregressiveTone(corrected, unknown, avmOpts.heroTone);
+      stabilized = stab.rgba;
+      driftLuma = stab.driftLuma;
+    }
+  }
+  const comp = stage('view.feather', () => featherComposite(p.state, stabilized, activeMasks, size, size, feather * k));
+  const leftOver = stage('view.untouched', () => untouched(p.state, gen, unknown, size, size));
   let nLeft = 0, nUnknown = 0;
   for (let i = 0; i < unknown.length; i++) { nLeft += leftOver[i]; nUnknown += unknown[i]; }
+  // Layer 1 + Layer 2 Per-View Decision Gate: prune cross-part material bleed, vanished 3D silhouettes, depth-edge
+  // halos, and shallow oblique ceiling projections *before* pixels ever enter the 3D atlas.
+  let gateDrop: Uint8Array | undefined;
+  let gateSummary: { decision: 'accept' | 'mask_parts' | 'retry'; badParts: string[]; droppedShare: number; silhouetteRecall: number; reason: string } | undefined;
+  if (avmOpts?.decisionGate && p.depth && p.nrm && nUnknown && p.spec.kind !== 'floor') {
+    const gRes = await evaluateViewDecisionGate({
+      clay: p.clay,
+      state: p.state,
+      gen,
+      depth: p.depth,
+      nrm: p.nrm,
+      cos: p.cos,
+      geometry: p.geometry,
+      unknown,
+      labels: p.labels ?? [],
+      size,
+      partBank: avmOpts.partBank,
+      opts: avmOpts.decisionGate,
+    });
+    gateDrop = gRes.dropMask;
+    gateSummary = {
+      decision: gRes.decision,
+      badParts: gRes.badParts,
+      droppedShare: gRes.droppedShare,
+      silhouetteRecall: gRes.silhouetteRecall,
+      reason: gRes.reason,
+    };
+  }
+
   // Faces of the level the model painted over (a prop turned into paving, a wall into an alley) stay unpainted too.
   const withheld = (extra?: Uint8Array) => {
-    const drop = nLeft && extra ? leftOver.map((v, i) => v | extra[i]) : nLeft ? leftOver : extra;
+    let drop: Uint8Array | undefined = nLeft ? leftOver : undefined;
+    if (gateDrop) drop = drop ? drop.map((v, i) => v | gateDrop![i]) : gateDrop;
+    if (extra) drop = drop ? drop.map((v, i) => v | extra[i]) : extra;
     const keep = drop ? (p.keep ?? p.geometry).map((v, i) => v & (1 - drop[i])) : p.keep;
     return keep ? keepOnly(comp, keep, p.geometry) : comp;
   };
-  const out = { gen, seconds: r.seconds, expanded: r.expanded, left: nUnknown ? nLeft / nUnknown : 0, providerUsed: r.providerUsed };
+  const cleanGen = p.prompt.object ? maskStudioBackdrop(gen, p.state, activeMasks.geometry) : gen;
+  const out = { gen: cleanGen, seconds: r.seconds, expanded: r.expanded, left: nUnknown ? nLeft / nUnknown : 0, providerUsed: r.providerUsed, ...(r.cost !== undefined ? { cost: r.cost } : {}), ...(driftLuma !== undefined ? { driftLuma } : {}), ...(gateSummary ? { gate: gateSummary } : {}), ...(preAlignSummary ? { preAlign: preAlignSummary } : {}) };
   if (check && nUnknown) {
     try {
       const planes: Planes | undefined = check.planes && (async (image, s) => { check.onPlanes?.(); return check.planes!(image, s); });
@@ -552,9 +832,8 @@ export function quote(plan: Pick<Plan, 'views' | 'waves'>, o: { firstModel: stri
   const goes = (o.secondGoes ?? 0) * plan.views.filter((v) => v.kind !== 'roof' && v.kind !== 'floor').length;
   const again = goes * fill;
   const paint = baseCost + again;
-  // Strict local runs without cloud fallback skip hosted MoGe-2 unless cloud fallback is enabled.
-  const strictLocal = eff.provider === 'local' && eff.providerFallback !== 'fal';
-  const planes = o.planes && !strictLocal ? (plan.views.length + holes + goes) * planePrice(size) : 0;
+  // Hosted MoGe-2 plane checks only run when fal access is available.
+  const planes = o.planes && hasFalAccess(eff) ? (plan.views.length + holes + goes) * planePrice(size) : 0;
   return { views: plan.views.length + holes, cost: paint + planes, paint, again, planes,
     seconds: 10 * (plan.waves.length + holes + goes), provider: eff.provider ?? 'fal' };
 }
@@ -577,8 +856,12 @@ export async function runPipeline(engine: Engine, opts: Partial<PipelineOptions>
     localModel: o.localModel,
     localWorkflow: o.localWorkflow,
     localTail: o.localTail,
+    openrouterModel: o.openrouterModel,
+    openrouterVisionModel: o.openrouterVisionModel,
+    openrouterUrl: o.openrouterUrl,
+    openrouterKey: o.openrouterKey,
   });
-  const strictLocal = jobProvider.provider === 'local' && jobProvider.providerFallback !== 'fal';
+  const strictLocal = jobProvider.provider === 'local' && jobProvider.providerFallback !== 'fal' && jobProvider.providerFallback !== 'openrouter';
   const S = engine.size;
   const views: ViewRecord[] = [];
   let cost = 0;
@@ -639,27 +922,76 @@ export async function runPipeline(engine: Engine, opts: Partial<PipelineOptions>
   const painted: { index: number; spec: ViewSpec; url: string }[] = [];
   const remember = (index: number, spec: ViewSpec, gen: Uint8ClampedArray) => {
     const n = Math.min(1024, S);
-    painted.push({ index, spec, url: toDataUrl(resizeRGBA(gen, S, S, n), n, n, 'image/jpeg', 0.85) });
+    stage('view.remember', () => painted.push({ index, spec, url: toDataUrl(resizeRGBA(gen, S, S, n), n, n, 'image/jpeg', 0.85) }));
   };
   const tailStart = jobProvider.localTail && plan.budget?.localModelTailViews
     ? Math.max(1, plan.views.length - plan.budget.localModelTailViews)
     : Infinity;
-  const usePlanes = o.checkPlanes && !strictLocal;
-  const generate = (p: PreparedView, index: number, vi?: number) => {
-    const site = siteFor(p, siteImages, o.styleMax);
-    const swatches = reference(p);
-    const refs = p.prompt.mode === 'fill' && p.focus && p.model.maxRefs && o.references > 0
+  const usePlanes = o.checkPlanes && hasFalAccess(jobProvider);
+  const depthCfg = projectionDepthConfig(engine.level);
+  const useSingleImageLock = o.singleImageLock ?? !!o.plan.autoregressive;
+  const useDecisionGate = o.decisionGate ?? !!o.plan.autoregressive;
+  const preAlignOpts: PreAlignOptions | undefined = o.preAlign === false
+    ? undefined
+    : o.preAlign === true
+      ? {}
+      : typeof o.preAlign === 'object'
+        ? o.preAlign
+        : engine.level.mode === 'object'
+          ? {}
+          : undefined;
+  const gateOpts: DecisionGateOptions | undefined = useDecisionGate
+    ? {
+        silhouetteGuardPx: o.silhouetteGuardPx ?? 4,
+        ...(o.silhouetteBleedBandPx !== undefined ? { silhouetteBleedBandPx: o.silhouetteBleedBandPx } : {}),
+        ceilingMinCos: o.ceilingMinCos ?? 0.38,
+        depthJump: depthCfg.gateDepthJump,
+        minDepthStep: depthCfg.gateMinDepthStep,
+        ...(o.vlmJudge ? { vlmJudge: o.vlmJudge } : {}),
+      }
+    : undefined;
+  // Hero anchor exposure/tint bank + per-part photometric signature bank (for cross-part bleed detection)
+  let heroTone: HeroToneStats | undefined;
+  let heroBank: HeroToneBank | undefined;
+  let partBank: PartAppearanceBank | undefined;
+  const firstCont = cont?.views.find((v) => v.gen?.length && v.spec.kind !== 'roof' && v.spec.kind !== 'floor');
+  if (firstCont) {
+    const gMask = new Uint8Array(S * S);
+    for (let i = 0; i < gMask.length; i++) gMask[i] = firstCont.comp[4 * i + 3] > 0 ? 1 : 0;
+    heroTone = computeHeroToneStats(firstCont.gen, gMask);
+  }
+  const generate = (p: PreparedView, index: number, vi?: number, forceSingleLock?: boolean) => {
+    const locked = shouldUseSingleImageLock({
+      singleImageLock: forceSingleLock ?? useSingleImageLock,
+      isFirst: p.isFirst,
+      knownShare: 1 - p.unknownFraction,
+    });
+    const site = locked ? [] : siteFor(p, siteImages, o.styleMax);
+    const swatches = locked ? undefined : reference(p);
+    const refs = !locked && p.prompt.mode === 'fill' && p.focus && p.model.maxRefs && o.references > 0
       ? pickReferences(p.focus, painted, Math.min(o.references, p.model.maxRefs), engine.level.bvh) : [];
+    if (locked) {
+      p.prompt.site = undefined;
+      p.prompt.swatches = undefined;
+    }
     p.prompt.references = refs.length || undefined;
     p.refs = refs.map((r) => r.index);
     const callProvider: ProviderOptions = vi !== undefined && vi >= tailStart
-      ? { ...jobProvider, provider: 'local', providerFallback: jobProvider.providerFallback === 'none' ? 'fal' : jobProvider.providerFallback }
+      ? { ...jobProvider, provider: 'local', providerFallback: jobProvider.providerFallback === 'none' ? (jobProvider.provider === 'openrouter' ? 'openrouter' : 'fal') : jobProvider.providerFallback }
       : jobProvider;
+    const avmOpts = (locked || gateOpts || preAlignOpts)
+      ? {
+          depthCfg,
+          ...(locked ? { cleanReprojection: true, heroTone, heroBank } : {}),
+          ...(gateOpts ? { decisionGate: gateOpts, partBank } : {}),
+          ...(preAlignOpts ? { preAlign: preAlignOpts } : {}),
+        }
+      : undefined;
     // A floor view isn't checked against the blockout: the ground is one face of one material, and the check's
     // segmenter picks out single stones. Only ground pixels of it are projected.
     return withRetry((attempt) => generateView(p, S, o.seed + 1000 * attempt + index, o.feather, signal,
       p.spec.kind !== 'floor' && check ? { ...check, planes: usePlanes ? falPlanes(p.spec.fov, signal) : undefined, onPlanes: planeCall, cells: o.checkCells } : undefined,
-      swatches, refs.map((r) => r.url), site, callProvider));
+      swatches, refs.map((r) => r.url), site, callProvider, avmOpts));
   };
   /**
    * What of a checked view goes onto the level. If enough of it was held back and the view has a second go left,
@@ -681,12 +1013,117 @@ export async function runPipeline(engine: Engine, opts: Partial<PipelineOptions>
   const waveBase = cont ? Math.max(-1, ...cont.views.map((v) => v.wave)) + 1 : 0;
   for (let w = 0; w < plan.waves.length; w++) {
     if (signal?.aborted) break;
+    const isHeroSheetWave = w === 0 && !cont && Boolean(plan.heroSheet) && plan.waves[0].length === 4;
     const prepared = plan.waves[w].map((vi) => {
-      const p = { vi, ...prepareView(engine, { ...plan.views[vi], id: indexBase + vi }, o, vi === 0 && !cont, roofsByPass) };
+      const p = { vi, ...prepareView(engine, { ...plan.views[vi], id: indexBase + vi }, o, (vi === 0 || isHeroSheetWave) && !cont, roofsByPass) };
       if (!p.skip) onEvent({ type: 'view-start', index: indexBase + vi, wave: waveBase + w, model: p.model.key, state: p.state });
       return p;
     });
     const todo = prepared.filter((p) => !p.skip);
+
+    // Synchronized 2×2 Hero Turnaround Wave 0 (#4): paint all four 3/4 corner views in ONE single model call,
+    // split cleanly, pre-align & decision-gate each corner against its own 3D G-buffer, and project together!
+    if (isHeroSheetWave && todo.length === 4) {
+      const p0 = todo[0];
+      const gridRgba = packGrid2x2(
+        [todo[0].sent ?? todo[0].state, todo[1].sent ?? todo[1].state, todo[2].sent ?? todo[2].state, todo[3].sent ?? todo[3].state],
+        S, S,
+      );
+      const allPartNames = [...new Set(todo.flatMap((p) => (p.prompt.parts ? p.prompt.parts.split(/,\s*/) : [])))].join(', ');
+      const sheetPromptCtx: PromptContext = { ...p0.prompt, mode: 'first', parts: allPartNames };
+      const sheetPromptText = heroTurnaroundPrompt(sheetPromptCtx);
+      const sheetModel: EditModel = {
+        ...p0.model,
+        text: () => sheetPromptText,
+        input: (inp) => ({ ...p0.model.input(inp), prompt: sheetPromptText }),
+      };
+      const sheetSite = siteFor({ model: p0.model, prompt: sheetPromptCtx, spec: p0.spec }, siteImages, o.styleMax);
+      const sheetRes = await withRetry((attempt) => routeEdit(
+        sheetModel,
+        {
+          imageUrl: toDataUrl(gridRgba, S, S, 'image/jpeg', 0.95),
+          ...(sheetSite.length ? { styleUrls: sheetSite } : {}),
+          prompt: sheetPromptCtx,
+          seed: o.seed + 1000 * attempt,
+          size: S,
+        },
+        signal,
+        jobProvider,
+      ));
+      const rawGrid = bitmapToRGBA(sheetRes.image, S, S);
+      const panels = splitGrid2x2(rawGrid, S, S, 2);
+      const kScale = S / 1024;
+      const sheetCost = sheetRes.providerUsed === 'local' ? 0 : (sheetRes.cost ?? viewPrice({ model: p0.model, prompt: sheetPromptCtx }, S));
+      cost += sheetCost;
+      onEvent({ type: 'check', message: `hero 2x2 turnaround sheet painted in ${sheetRes.seconds.toFixed(1)}s (1 call for 4 views, $${sheetCost.toFixed(3)})` });
+
+      for (let pi = 0; pi < 4; pi++) {
+        const p = todo[pi];
+        let panelGen = p.prompt.object
+          ? neutralizeStudioWhiteBalance(panels[pi], p.state, p.masks.geometry)
+          : panels[pi];
+        if (preAlignOpts) {
+          const pa = preAlignGeneratedView({
+            gen: panelGen,
+            clay: p.clay,
+            geometry: p.masks.geometry,
+            depth: p.depth,
+            nrm: p.nrm,
+            size: S,
+            opts: { depthJump: depthCfg.gateDepthJump, minDepthStep: depthCfg.gateMinDepthStep, ...preAlignOpts },
+          });
+          if (pa.applied) {
+            panelGen = pa.rgba;
+            onEvent({ type: 'check', message: `pre-align hero panel ${pi}: edge NCC ${pa.edgeCorrBefore.toFixed(3)} -> ${pa.edgeCorrAfter.toFixed(3)} (mean ${pa.meanShiftPx}px, max ${pa.maxShiftPx}px)` });
+          }
+        }
+        const corrected = colorCorrect(p.state, panelGen, p.masks, S, S, { band: 6 * kScale, blur: Math.round(8 * kScale), falloff: 120 * kScale });
+        const unknown = p.masks.geometry.map((g, idx) => (g && !p.masks.known[idx] ? 1 : 0));
+        const comp0 = featherComposite(p.state, corrected, p.masks, S, S, o.feather * kScale);
+        const leftOver = untouched(p.state, panelGen, unknown, S, S);
+        let nLeft = 0, nUnknown = 0;
+        for (let i = 0; i < unknown.length; i++) { nLeft += leftOver[i]; nUnknown += unknown[i]; }
+        let drop: Uint8Array | undefined = nLeft ? leftOver : undefined;
+        if (gateOpts && p.depth && p.nrm && nUnknown) {
+          const gRes = await evaluateViewDecisionGate({
+            clay: p.clay, state: p.state, gen: panelGen, depth: p.depth, nrm: p.nrm, cos: p.cos,
+            geometry: p.geometry, unknown, labels: p.labels ?? [], size: S, partBank, opts: gateOpts,
+          });
+          drop = drop ? drop.map((v, idx) => v | gRes.dropMask[idx]) : gRes.dropMask;
+          if (gRes.decision !== 'accept') {
+            onEvent({ type: 'check', message: `decision gate hero panel ${pi}: ${gRes.reason} (${(100 * gRes.droppedShare).toFixed(0)}% guarded)` });
+          }
+        }
+        const keep = drop ? (p.keep ?? p.geometry).map((v, idx) => v & (1 - drop![idx])) : p.keep;
+        const comp = keep ? keepOnly(comp0, keep, p.geometry) : comp0;
+
+        if (!heroTone) heroTone = computeHeroToneStats(panelGen, p.geometry);
+        if (p.partBuckets) heroBank = updateHeroToneBank(heroBank, panelGen, p.geometry, p.partBuckets);
+        if (p.nrm) {
+          const valid = new Uint8Array(S * S);
+          for (let i = 0; i < valid.length; i++) valid[i] = comp[4 * i + 3] > 0 ? 1 : 0;
+          partBank = updatePartAppearanceBank(partBank, panelGen, p.nrm, valid, S, S);
+        }
+        // Give Wave 0 panels 0.80× linear density so Wave 1 views keep Wave 0's painted surfaces visible as
+        // pixel-locked reference (preventing wholesale clay resets), while close-up detail probes (>=1.6× closer)
+        // still cleanly upgrade high-detail surfaces at full native resolution.
+        const panelDetail = detailOf(p.model, S) * 0.80;
+        engine.paint(p.spec, comp, panelDetail);
+        const cleanPanelGen = p.prompt.object ? maskStudioBackdrop(panelGen, p.state, p.masks.geometry) : panelGen;
+        const view: ViewRecord = {
+          index: indexBase + p.vi, wave: waveBase + w, spec: p.spec, model: p.model.key, provider: sheetRes.providerUsed,
+          first: true, unknownFraction: p.unknownFraction, prompt: sheetPromptText, left: nUnknown ? nLeft / nUnknown : 0,
+          swatches: false, seconds: sheetRes.seconds / 4, price: sheetCost / 4, detail: panelDetail,
+          clay: p.clay, state: p.sent ?? p.state, edit: p.edit, gen: cleanPanelGen, comp,
+          coverage: engine.atlas.coverage(), predicted: plan.predicted[p.vi],
+        };
+        views.push(view);
+        remember(view.index, p.spec, cleanPanelGen);
+        onEvent({ type: 'view-done', view, cost, elapsed: (performance.now() - t0) / 1000 });
+      }
+      continue;
+    }
+
     const results = await Promise.all(todo.map((p) => generate(p, indexBase + p.vi, p.vi)
       .then((r) => ({ ok: true as const, r }), (e) => ({ ok: false as const, e }))));
     for (let k = 0; k < todo.length; k++) {
@@ -697,8 +1134,23 @@ export async function runPipeline(engine: Engine, opts: Partial<PipelineOptions>
         continue;
       }
       const kept = settle(p.vi, res.r);
+      if (res.r.preAlign?.applied) {
+        onEvent({ type: 'check', message: `pre-align view ${indexBase + p.vi}: edge NCC ${res.r.preAlign.edgeCorrBefore.toFixed(3)} -> ${res.r.preAlign.edgeCorrAfter.toFixed(3)} (mean ${res.r.preAlign.meanShiftPx}px, max ${res.r.preAlign.maxShiftPx}px, ${res.r.preAlign.activeCells} cells)` });
+      }
+      if (res.r.gate && res.r.gate.decision !== 'accept') {
+        onEvent({ type: 'check', message: `decision gate view ${indexBase + p.vi}: ${res.r.gate.reason} (${(100 * res.r.gate.droppedShare).toFixed(0)}% guarded)` });
+      }
+      if (p.spec.kind !== 'roof' && p.spec.kind !== 'floor') {
+        if (!heroTone) heroTone = computeHeroToneStats(res.r.gen, p.geometry);
+        if (p.partBuckets) heroBank = updateHeroToneBank(heroBank, res.r.gen, p.geometry, p.partBuckets);
+        if (p.nrm) {
+          const valid = new Uint8Array(S * S);
+          for (let i = 0; i < valid.length; i++) valid[i] = kept.comp[4 * i + 3] > 0 ? 1 : 0;
+          partBank = updatePartAppearanceBank(partBank, res.r.gen, p.nrm, valid, S, S);
+        }
+      }
       engine.paint(p.spec, kept.comp, detailOf(p.model, S));
-      const paidPrice = res.r.providerUsed === 'local' ? 0 : viewPrice(p, S);
+      const paidPrice = res.r.providerUsed === 'local' ? 0 : (res.r.cost ?? viewPrice(p, S));
       cost += paidPrice;
       const view: ViewRecord = {
         index: indexBase + p.vi, wave: waveBase + w, spec: p.spec, model: p.model.key, provider: res.r.providerUsed, first: p.isFirst, unknownFraction: p.unknownFraction,
@@ -791,7 +1243,7 @@ export async function runPipeline(engine: Engine, opts: Partial<PipelineOptions>
       try {
         const r = await generate(p, indexBase + vi, vi);
         engine.paint(p.spec, r.comp, detailOf(p.model, S));
-        const paidPrice = r.providerUsed === 'local' ? 0 : viewPrice(p, S);
+        const paidPrice = r.providerUsed === 'local' ? 0 : (r.cost ?? viewPrice(p, S));
         cost += paidPrice;
         const kind = kindOf(p.spec);
         trust[kind] = 0.5 * trust[kind] + 0.5 * (1 - (r.ignored ?? 0));
@@ -813,13 +1265,354 @@ export async function runPipeline(engine: Engine, opts: Partial<PipelineOptions>
     probe.stateTarget.dispose();
    }
   }
+
+  // AVM Pose-Ranked Co-Visibility Cleanup Pass: automatically selects up to `covisBudget` (typically 1–2) extra views
+  // targeting the largest remaining unpainted/grazing surfaces (e.g., under stair landings, recessed reveals), ranked
+  // by deficit area × paintability × pose co-visibility with already-painted anchors — skipping automatically when clean.
+  let covisCleanup: CovisCleanupSummary | undefined;
+  const covisBudget = o.covisCleanup ?? o.plan.covisCleanup ?? 0;
+  if (covisBudget > 0 && !signal?.aborted) {
+    const cRes = await runPoseRankedCleanupPass(engine, plan, [...(cont?.views ?? []), ...views], o, {
+      maxViews: covisBudget,
+      singleImageLock: useSingleImageLock || o.singleImageLock !== false,
+      signal,
+      indexBase: indexBase + plan.views.length,
+      waveBase: waveBase + plan.waves.length,
+      generate: (p, idx) => generate(p, idx, undefined, useSingleImageLock || o.singleImageLock !== false),
+      onEvent,
+      t0,
+      costSoFar: () => cost,
+      onViewAdded: (view, paidPrice) => {
+        cost += paidPrice;
+        views.push(view);
+        remember(view.index, view.spec, view.gen);
+      },
+    });
+    covisCleanup = cRes.summary;
+  }
+
   const seconds = (performance.now() - t0) / 1000;
   const record: RunRecord = cont
     ? { level: engine.level.name, options: o, views: [...cont.views, ...views], cost: cont.cost + cost, seconds: cont.seconds + seconds,
+        ...(covisCleanup ? { covisCleanup } : {}),
         plan: { ...plan, points: plan.points, views: [...cont.plan.views, ...plan.views.map((v, i) => ({ ...v, id: indexBase + i }))],
           waves: [...cont.plan.waves, ...plan.waves.map((wv) => wv.map((vi) => vi + cont.plan.views.length))],
           viewCells: [...cont.plan.viewCells ?? [], ...plan.viewCells], predicted: [...cont.plan.predicted, ...plan.predicted] } }
-    : { level: engine.level.name, options: o, plan, views, cost, seconds };
+    : { level: engine.level.name, options: o, plan, views, cost, seconds, ...(covisCleanup ? { covisCleanup } : {}) };
   onEvent({ type: 'done', record });
   return record;
+}
+
+export interface PoseRankedCleanupOptions {
+  maxViews?: number;
+  grazingAbs?: number;
+  minDeficitShare?: number;
+  singleImageLock?: boolean;
+  dry?: boolean;
+  signal?: AbortSignal;
+  indexBase?: number;
+  waveBase?: number;
+  generate?: (p: PreparedView, index: number) => Promise<Awaited<ReturnType<typeof generateView>>>;
+  onEvent?: (e: PipelineEvent) => void;
+  t0?: number;
+  costSoFar?: () => number;
+  onViewAdded?: (view: ViewRecord, paidPrice: number) => void;
+}
+
+/**
+ * Execute the AVM Pose-Ranked Co-Visibility Cleanup Pass over the live atlas (either inline at the end of `runPipeline`
+ * or standalone on any painted/loaded run via `Session.covisCleanup`).
+ */
+export async function runPoseRankedCleanupPass(
+  engine: Engine,
+  plan: Plan,
+  anchorViews: ViewRecord[],
+  o: PipelineOptions,
+  opts: PoseRankedCleanupOptions = {},
+): Promise<{ views: ViewRecord[]; summary: CovisCleanupSummary }> {
+  const maxViews = Math.max(0, opts.maxViews ?? 2);
+  const grazingAbs = opts.grazingAbs ?? 0.075;
+  const minDeficitShare = opts.minDeficitShare ?? 0.015;
+  const S = engine.size;
+  const t0 = opts.t0 ?? performance.now();
+
+  const cells = engine.atlas.texelGeometry(256);
+  const wAttr = engine.level.geometry.getAttribute('weight');
+  let weights: Float32Array | undefined;
+  if (wAttr) {
+    const triW = new Float32Array(Math.floor(wAttr.count / 3));
+    for (let t = 0; t < triW.length; t++) triW[t] = wAttr.getX(3 * t);
+    weights = cellWeights(engine.level.geometry.getAttribute('uv').array, triW, 256);
+  }
+
+  const before = findUnpaintedGrazingTargets(cells.pos, cells.nrm, engine.atlas.cellQuality(256), {
+    grazingAbs,
+    weights,
+  });
+  const covered = Math.max(1, before.coveredCells);
+  const paintedBefore = +(1 - before.unpaintedCells / covered).toFixed(4);
+  const grazingBefore = +(before.grazingCells / covered).toFixed(4);
+
+  if (maxViews === 0 || before.targets.length === 0) {
+    return {
+      views: [],
+      summary: {
+        viewsAdded: 0,
+        paintedBefore,
+        paintedAfter: paintedBefore,
+        grazingBefore,
+        grazingAfter: grazingBefore,
+        meanPoseCoVisibility: 0,
+        cost: 0,
+        candidatesEvaluated: 0,
+        cameras: [],
+      },
+    };
+  }
+
+  const cands = buildCleanupCandidates(engine.level, before.targets, plan.points, { perTarget: 3, fov: 75 });
+  const sceneDiag = Math.max(1, engine.level.bounds.getSize(new THREE.Vector3()).length());
+  const PROBE = 256;
+  const probe = new ViewRenderer(engine.gpu, engine.level, PROBE);
+  const shape: ({ sky: number; faces: number; maxFace: number } | undefined)[] = cands.map(() => undefined);
+  const used = new Set<number>();
+  const trust = { level: 1, steep: 1 };
+  const kindOf = (c: ViewSpec) => (Math.abs(c.pitch) > THREE.MathUtils.degToRad(35) ? 'steep' : 'level');
+
+  const addedViews: ViewRecord[] = [];
+  const anchors: { spec: ViewSpec; cells?: Int32Array }[] = anchorViews.map((v, idx) => ({
+    spec: v.spec,
+    cells: plan.viewCells?.[idx]?.cells?.length ? plan.viewCells[idx].cells : undefined,
+  }));
+  const G = plan.grid || 256;
+  const coVisScores: number[] = [];
+  const selectedCameras: NonNullable<CovisCleanupSummary['cameras']> = [];
+  let cleanupCost = 0;
+  let nextIndex = opts.indexBase ?? (anchorViews.length ? Math.max(...anchorViews.map((v) => v.index)) + 1 : plan.views.length);
+  let nextWave = opts.waveBase ?? plan.waves.length;
+
+  try {
+    for (let step = 0; step < maxViews && used.size < cands.length && !opts.signal?.aborted; step++) {
+      let best = -1;
+      let bestResult: ReturnType<typeof scoreCleanupCandidate> | null = null;
+
+      for (let k = 0; k < cands.length; k++) {
+        if (used.has(k)) continue;
+        const c = cands[k];
+        probe.renderGeometry(makeCamera(c));
+        // `cap = grazingAbs`: mask.g < 128 marks pixels that are unpainted OR currently captured below `grazingAbs`
+        const { mask } = probe.renderState(null, engine.atlas, engine.options.qualityRatio, grazingAbs);
+        const uvq = engine.gpu.readF32(probe.geometryTarget, 2);
+        const targetCells = new Uint8Array(G * G);
+        let deficitPx = 0, geoPx = 0, cosSum = 0;
+        for (let i = 0; i < mask.length; i += 4) {
+          if (mask[i] > 127) {
+            geoPx++;
+            const u = uvq[i], v = uvq[i + 1];
+            if (u >= 0 && u <= 1 && v >= 0 && v <= 1) {
+              const cx = Math.min(G - 1, Math.floor(u * G));
+              const cy = Math.min(G - 1, Math.floor(v * G));
+              targetCells[cy * G + cx] = 1;
+            }
+            if (mask[i + 1] < 128 || mask[i + 2] < 128) {
+              // Only credit deficit pixels this cleanup camera actually sees cleanly head-on (no new grazing smears!)
+              const qCam = uvq[i + 2], cosCam = Math.max(0, uvq[i + 3]);
+              if (qCam >= grazingAbs * 1.15 && cosCam >= 0.30) {
+                deficitPx++;
+                cosSum += cosCam;
+              }
+            }
+          }
+        }
+        let sh = shape[k];
+        if (!sh) {
+          const f = viewFaces(engine.gpu.readF32(probe.geometryTarget, 0), engine.gpu.readF32(probe.geometryTarget, 1), PROBE);
+          const shares = f.faces.map((face) => face.cells / (GRID * GRID));
+          sh = shape[k] = { sky: 1 - geoPx / (PROBE * PROBE), faces: shares.length, maxFace: Math.max(0, ...shares) };
+        }
+        const scored = scoreCleanupCandidate({
+          candidate: c,
+          paintedAnchors: anchors,
+          deficitPx,
+          geoPx,
+          totalPx: PROBE * PROBE,
+          shape: sh,
+          sceneDiag,
+          meanDeficitCos: deficitPx > 0 ? cosSum / deficitPx : 0,
+          targetCells,
+          trust: trust[kindOf(c)],
+          minDeficitShare,
+        });
+        if (scored.worthPainting && (!bestResult || scored.score > bestResult.score)) {
+          best = k;
+          bestResult = scored;
+        }
+      }
+
+      if (best < 0 || !bestResult) break;
+      used.add(best);
+      const spec = cands[best];
+      const lookDir = viewDirection(spec);
+      const targetPt: [number, number, number] = [
+        +(spec.position[0] + lookDir.x * 3).toFixed(2),
+        +(spec.position[1] + lookDir.y * 3).toFixed(2),
+        +(spec.position[2] + lookDir.z * 3).toFixed(2),
+      ];
+      selectedCameras.push({
+        position: spec.position.map((v) => +v.toFixed(2)) as [number, number, number],
+        target: targetPt,
+        fov: spec.fov,
+        deficitShare: +bestResult.deficitShare.toFixed(4),
+        poseCoVisibility: +bestResult.poseCoVisibility.toFixed(3),
+      });
+      coVisScores.push(bestResult.poseCoVisibility);
+
+      if (opts.dry) {
+        anchors.push({ spec });
+        continue;
+      }
+
+      const vi = plan.views.length;
+      const p = prepareView(engine, { ...spec, id: nextIndex }, { ...o, plainFills: true }, false, false, grazingAbs);
+      if (p.skip) continue;
+      // Withhold peripheral grazing angles (`cos < 0.28` or `q < grazingAbs`) from cleanup projection so cleanup cameras
+      // only write crisp head-on paint into target reveals and never splatter new grazing streaks onto side walls.
+      if (p.keep && p.depth) {
+        for (let i = 0; i < p.keep.length; i++) {
+          if (!p.keep[i]) continue;
+          const q = p.cos[i] / Math.max(0.5, p.depth[i]);
+          if (p.cos[i] < 0.28 || q < grazingAbs) p.keep[i] = 0;
+        }
+      }
+
+      plan.views.push({ ...spec, id: vi });
+      plan.waves.push([vi]);
+      plan.viewCells.push({ cells: new Int32Array(0), q: new Float32Array(0) });
+      plan.predicted.push(plan.predicted[plan.predicted.length - 1] ?? 0);
+      opts.onEvent?.({
+        type: 'check',
+        message: `co-vis cleanup ${addedViews.length + 1}/${maxViews}: ${(100 * bestResult.deficitShare).toFixed(1)}% unpainted/grazing · pose affinity ${bestResult.poseCoVisibility.toFixed(2)}`,
+      });
+      opts.onEvent?.({ type: 'view-start', index: nextIndex, wave: nextWave, model: p.model.key, state: p.state });
+
+      try {
+        const jobProv = mergeProviderOptions({
+          provider: o.provider,
+          providerFallback: o.providerFallback,
+          localBackend: o.localBackend,
+          localUrl: o.localUrl,
+          localModel: o.localModel,
+          localWorkflow: o.localWorkflow,
+          localTail: o.localTail,
+          openrouterModel: o.openrouterModel,
+          openrouterVisionModel: o.openrouterVisionModel,
+          openrouterUrl: o.openrouterUrl,
+          openrouterKey: o.openrouterKey,
+        });
+        const firstAnchor = anchorViews.find((v) => v.gen?.length && v.spec.kind !== 'roof' && v.spec.kind !== 'floor');
+        let cleanupHeroTone: HeroToneStats | undefined;
+        if (firstAnchor?.comp?.length) {
+          const gMask = new Uint8Array(firstAnchor.comp.length / 4);
+          for (let i = 0; i < gMask.length; i++) gMask[i] = firstAnchor.comp[4 * i + 3] > 0 ? 1 : 0;
+          cleanupHeroTone = computeHeroToneStats(firstAnchor.gen, gMask);
+        }
+        const r = opts.generate
+          ? await opts.generate(p, nextIndex)
+          : await withRetry((attempt) => {
+              const locked = shouldUseSingleImageLock({
+                singleImageLock: opts.singleImageLock ?? true,
+                isFirst: false,
+                knownShare: 1 - p.unknownFraction,
+              });
+              if (locked) {
+                p.prompt.site = undefined;
+                p.prompt.swatches = undefined;
+                p.prompt.references = undefined;
+              }
+              return generateView(
+                p,
+                S,
+                o.seed + 1000 * attempt + nextIndex,
+                o.feather,
+                opts.signal,
+                undefined,
+                undefined,
+                undefined,
+                undefined,
+                jobProv,
+                locked ? { cleanReprojection: true, heroTone: cleanupHeroTone } : undefined,
+              );
+            });
+        engine.paint(p.spec, r.comp, detailOf(p.model, S));
+        const paidPrice = r.providerUsed === 'local' ? 0 : (r.cost ?? viewPrice(p, S));
+        cleanupCost += paidPrice;
+        const kind = kindOf(p.spec);
+        trust[kind] = 0.5 * trust[kind] + 0.5 * (1 - (r.ignored ?? 0));
+        const view: ViewRecord = {
+          index: nextIndex,
+          wave: nextWave,
+          spec: p.spec,
+          model: p.model.key,
+          provider: r.providerUsed,
+          first: false,
+          unknownFraction: p.unknownFraction,
+          prompt: promptText(p),
+          left: r.left,
+          ignored: r.ignored,
+          merged: r.merged,
+          seconds: r.seconds,
+          price: paidPrice,
+          ...(detailOf(p.model, S) < 1 ? { detail: detailOf(p.model, S) } : {}),
+          clay: p.clay,
+          state: p.sent ?? p.state,
+          edit: p.edit,
+          gen: r.gen,
+          comp: r.comp,
+          coverage: engine.atlas.coverage(),
+          predicted: plan.predicted[vi],
+        };
+        addedViews.push(view);
+        anchors.push({ spec: p.spec });
+        opts.onViewAdded?.(view, paidPrice);
+        opts.onEvent?.({
+          type: 'view-done',
+          view,
+          cost: opts.costSoFar ? opts.costSoFar() : cleanupCost,
+          elapsed: (performance.now() - t0) / 1000,
+        });
+        nextIndex++;
+        nextWave++;
+      } catch (e) {
+        opts.onEvent?.({ type: 'error', index: nextIndex, message: String((e as Error)?.message ?? e) });
+      }
+    }
+  } finally {
+    probe.geometryTarget.dispose();
+    probe.stateTarget.dispose();
+  }
+
+  const after = findUnpaintedGrazingTargets(cells.pos, cells.nrm, engine.atlas.cellQuality(256), {
+    grazingAbs,
+    weights,
+  });
+  const paintedAfter = +(1 - after.unpaintedCells / covered).toFixed(4);
+  const grazingAfter = +(after.grazingCells / covered).toFixed(4);
+  const meanPoseCoVisibility = coVisScores.length
+    ? +(coVisScores.reduce((a, b) => a + b, 0) / coVisScores.length).toFixed(3)
+    : 0;
+
+  return {
+    views: addedViews,
+    summary: {
+      viewsAdded: opts.dry ? 0 : addedViews.length,
+      paintedBefore,
+      paintedAfter,
+      grazingBefore,
+      grazingAfter,
+      meanPoseCoVisibility,
+      cost: +cleanupCost.toFixed(4),
+      candidatesEvaluated: cands.length,
+      cameras: selectedCameras,
+    },
+  };
 }

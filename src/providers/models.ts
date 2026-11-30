@@ -43,6 +43,14 @@ export interface EditModel {
   readsNotes?: boolean;
   /** Built-in local backend affinity for local zero-cost models (providers/local.ts). */
   localBackend?: 'auto' | 'comfyui' | 'diffusers' | 'hunyuan3d' | 'procedural';
+  /** Native OpenRouter model slug (`POST /api/v1/images`, providers/openrouter.ts). */
+  openrouterModel?: string;
+  /** Maximum OpenRouter `resolution` tier accepted by this model (`'1K'`, `'2K'`, or `'4K'`). */
+  openrouterMaxResolution?: '1K' | '2K' | '4K';
+  /** Whether OpenRouter accepts an integer `seed` parameter for this model (default `true`). */
+  openrouterSupportsSeed?: boolean;
+  /** Whether OpenRouter accepts an `output_format` parameter for this model (default `true`). */
+  openrouterSupportsOutputFormat?: boolean;
   /** The prompt this model is sent, when it is not one of the two standard wordings as they are. */
   text?(c: PromptContext): string;
   input(i: EditInput): Record<string, unknown>;
@@ -129,6 +137,8 @@ export interface PromptContext {
   object?: boolean;
   /** Geometry-derived cavity grime & exposed-ridge wear cues present in the view's unpainted surfaces. */
   wear?: { cavity?: boolean; ridge?: boolean };
+  /** Unpainted guide appearance: default plain `'clay'`, or `'semantic-ao'` (smooth color-coded material zones + 3D AO/curvature). */
+  guide?: 'clay' | 'semantic-ao';
 }
 
 /**
@@ -237,7 +247,7 @@ const light = (c: PromptContext) => (c.diffuse ? 'no lighting or shading of any 
   ? c.setting?.light ?? 'soft, even overcast daylight with no cast shadows and no sunlit patches'
   : 'the same light direction and shadows');
 const surfaces = (c: PromptContext) => c.object
-  ? `Every part of the object keeps its exact silhouette, edges and proportions; ${c.notes ? 'apart from what the notes ask for, nothing new is added' : 'nothing is added around or behind the object'}: no people, text, labels, pedestals or background scenery.`
+  ? `The uniform flat neutral grey studio background surrounding the object stays completely solid, empty and unchanged — never turn the grey studio backdrop into walls, floors, rooms, shadows or scenery. Every part of the object keeps its exact silhouette, edges and proportions; ${c.notes ? 'apart from what the notes ask for, nothing new is added' : 'nothing is added around, behind or attached to the object'}: no people, text, labels, pedestals, extra pipes or background scenery. Keep deep bores and recesses softly lit and legible, never crushed to pure black.`
   : `${c.setting?.carriers ?? 'Walls'} may show flat details such as ${c.setting?.details ?? 'windows, doors, shutters and stonework'}, but nothing sticks out of them and ` +
     `${c.notes ? 'apart from what the notes ask for, nothing new is added' : 'nothing new is added'}: no ${forbidden(`${c.parts} ${c.notes ?? ''}`, c.setting?.additions)}.` +
     (c.floor ? ` The ground stays clear: ${c.setting?.ground ?? 'bare paving'}.` : '');
@@ -386,9 +396,31 @@ export const propSheetPrompt = (name: string, sides: number, look: string, film?
   'what the next shows, and in the materials and light of the place around it. It keeps its exact outline in every photo. Everything ' +
   'else in each photo stays exactly as it is, and the photos stay exactly where they are in the grid.');
 
+/** Adapt unpainted-surface wording when `guide === 'semantic-ao'` (smooth color-coded material zones instead of plain gray clay). */
+function applyGuideWording(text: string, c: PromptContext): string {
+  if (c.guide !== 'semantic-ao') return text;
+  const adapted = text
+    .replace(/\buntextured gray 3D render\b/g, 'smooth color-coded 3D reference render')
+    .replace(/\bplain gray untextured surfaces\b/g, 'smooth untextured color-coded surfaces')
+    .replace(/\bplain gray untextured shapes\b/g, 'smooth untextured color-coded shapes')
+    .replace(/\bplain gray untextured surface\b/g, 'smooth untextured color-coded surface')
+    .replace(/\bmasked gray surfaces\b/g, 'masked smooth color-coded surfaces')
+    .replace(/\bmasked gray shapes\b/g, 'masked smooth color-coded shapes')
+    .replace(/\bmasked gray ground\b/g, 'masked smooth color-coded ground')
+    .replace(/\bplain gray roofs\b/g, 'smooth color-coded roofs')
+    .replace(/\bplain gray ground\b/g, 'smooth color-coded ground')
+    .replace(/\bEvery gray shape\b/g, 'Every smooth color-coded shape')
+    .replace(/\bevery gray shape\b/g, 'every smooth color-coded shape')
+    .replace(/\bNo gray is left\b/g, 'No smooth untextured areas are left');
+  return `${adapted} Honor each color-coded material zone of the reference as its real physical material.${c.object ? ' Only texture surfaces belonging to the isolated object itself; leave the solid uniform grey studio background completely untouched.' : ''}`;
+}
+
 export const prompts = {
   /** Instruction-style (Fibo, Ideogram, Nano Banana, FLUX 3). */
   instruction(c: PromptContext): string {
+    return applyGuideWording(prompts.instructionRaw(c), c);
+  },
+  instructionRaw(c: PromptContext): string {
     if (c.mode === 'floor') {
       return `Paint the masked gray ground as ${c.floorLook}, seen from directly above: the camera points straight down, ` +
         `and the image shows about ${metres(c)} metres of ground from edge to edge. The ground is flat and fills the masked area` +
@@ -428,7 +460,10 @@ export const prompts = {
     if ((c.wording === 'transfer' || c.wording === 'production') && (c.mode === 'first' || c.mode === 'fill')) {
       return filmCaption(c) + (c.mode === 'fill' ? references(c) : '') + (c.notes ? NOTES : '');
     }
-    return prompts.captionBody(c) + wearClause(c) + site(c) + (c.mode === 'fill' ? references(c) : '') + (c.notes && c.mode !== 'floor' && c.mode !== 'roof' ? NOTES : '');
+    return applyGuideWording(
+      prompts.captionBody(c) + wearClause(c) + site(c) + (c.mode === 'fill' ? references(c) : '') + (c.notes && c.mode !== 'floor' && c.mode !== 'roof' ? NOTES : ''),
+      c,
+    );
   },
   captionBody(c: PromptContext): string {
     if (c.mode === 'floor' && c.variant !== undefined) {
@@ -473,6 +508,12 @@ export const prompts = {
         'and with detail of the same size. ' +
         `No gray is left, and the outlines stay exactly as they are${shapes(c)}.`;
     }
+    if (c.object && c.mode === 'fill') {
+      return `${styled(c) ? `${picture(c, c.look)}. It is` : `A photorealistic studio photo of ${c.look}, with ${light(c)},`} ` +
+        'identical to the first image in camera, perspective, composition, solid uniform neutral grey studio background, ' +
+        'and in every part of the object that already has texture; only the plain gray untextured surfaces belonging to the ' +
+        `isolated object itself now continue those materials seamlessly and keep their exact outlines${shapes(c)}. ${surfaces(c)}` + samples(c);
+    }
     return `${styled(c) ? `${picture(c, c.look)}. It is` : `A photorealistic photo of ${c.look}, with ${light(c)},`} ` +
       'identical to the first image in camera, perspective, ' +
       'composition and in every area that already has texture; the plain gray untextured ' + (c.shapes
@@ -489,10 +530,18 @@ const numbered = (text: string) => text.replace(/\bthe first image\b/gi, 'Image 
 export const MODELS: Record<string, EditModel> = {
   'flux3-klein': {
     key: 'flux3-klein', label: 'FLUX 3 Klein', endpoint: 'blackforestlabs/flux-3/klein/edit-image', mask: null, price: 0.009, maxStyle: 3,
+    openrouterModel: 'black-forest-labs/flux-3-image-klein', openrouterMaxResolution: '2K', openrouterSupportsSeed: true,
     // fal's list: $0.008 at 768 px, $0.009 at 1K, $0.011 at 1.5K, $0.014 at 2K, $0.036 at 4K
     priceAt: (s) => (s <= 768 ? 0.008 : s <= 1024 ? 0.009 : s <= 1536 ? 0.011 : s <= 2048 ? 0.014 : 0.036),
     input: (i) => ({ prompt: prompts.caption(i.prompt), image_urls: [i.imageUrl, ...(i.styleUrls ?? []), ...((i.prompt.swatches || i.prompt.reference) && i.swatchUrl ? [i.swatchUrl] : [])],
       image_size: size(i.size), seed: i.seed, output_format: 'png', enable_prompt_expansion: false, num_images: 1 }),
+  },
+  'seedream-5.5': {
+    key: 'seedream-5.5', label: 'Seedream 5.5', endpoint: 'fal-ai/bytedance/seedream/v5.5/edit', mask: null, price: 0.04, nativeSize: 2048, maxStyle: 3, maxRefs: 3,
+    openrouterModel: 'bytedance-seed/seedream-5-5', openrouterMaxResolution: '2K', openrouterSupportsSeed: false,
+    priceAt: (s) => (s <= 1024 ? 0.035 : 0.04),
+    input: (i) => ({ prompt: prompts.caption(i.prompt), image_urls: [i.imageUrl, ...(i.styleUrls ?? []), ...((i.prompt.swatches || i.prompt.reference) && i.swatchUrl ? [i.swatchUrl] : []), ...(i.refUrls ?? [])],
+      image_size: size(Math.min(2048, i.size)), output_format: 'png', num_images: 1 }),
   },
   // MiniMax H3 Image: no mask and no seed (the same call twice gives two different paintings), up to 16 input images
   // and 20 megapixels out. Charged by tokens: $1.50 per million of input image (5,122 for one image at any size),
@@ -518,6 +567,46 @@ export const MODELS: Record<string, EditModel> = {
     input: (i) => ({ instruction: prompts.instruction(i.prompt), image_urls: [i.imageUrl],
       seed: i.seed, ...(i.maskUrl && i.prompt.mode !== 'first' ? { mask_url: i.maskUrl } : {}) }),
   },
+  'ideogram-4.6': {
+    // Ideogram 4.6 Precise Edit on fal: #1 Rapidata multi-step edit, exact color & material fidelity, native up to 4K.
+    // Pricing: <= 2K: $0.06 (medium), $0.03 (low), $0.22 (high); > 2K (4K): $0.20 (medium), $0.06 (low), $0.60 (high).
+    key: 'ideogram-4.6', label: 'Ideogram 4.6 (2K/4K)', endpoint: 'ideogram/v4.6/edit', mask: 'black', price: 0.06, maxStyle: 3, maxRefs: 3,
+    priceAt: (s) => (s <= 2048 ? 0.06 : 0.2),
+    input: (i) => {
+      const useMask = Boolean(i.maskUrl && i.prompt.mode !== 'first');
+      const refs = [...(i.styleUrls ?? []), ...((i.prompt.swatches || i.prompt.reference) && i.swatchUrl ? [i.swatchUrl] : []), ...(i.refUrls ?? [])].slice(0, useMask ? 3 : 4);
+      return {
+        image_url: i.imageUrl,
+        prompt: prompts.instruction(i.prompt),
+        quality: 'medium',
+        image_size: 'auto',
+        seed: i.seed,
+        num_images: 1,
+        edit_precision: useMask ? 'high' : 'regular',
+        ...(useMask ? { mask_url: i.maskUrl } : {}),
+        ...(refs.length ? { reference_image_urls: refs } : {}),
+      };
+    },
+  },
+  'ideogram-4.6-low': {
+    key: 'ideogram-4.6-low', label: 'Ideogram 4.6 Fast (2K/4K)', endpoint: 'ideogram/v4.6/edit', mask: 'black', price: 0.03, maxStyle: 3, maxRefs: 3,
+    priceAt: (s) => (s <= 2048 ? 0.03 : 0.06),
+    input: (i) => {
+      const useMask = Boolean(i.maskUrl && i.prompt.mode !== 'first');
+      const refs = [...(i.styleUrls ?? []), ...((i.prompt.swatches || i.prompt.reference) && i.swatchUrl ? [i.swatchUrl] : []), ...(i.refUrls ?? [])].slice(0, useMask ? 3 : 4);
+      return {
+        image_url: i.imageUrl,
+        prompt: prompts.instruction(i.prompt),
+        quality: 'low',
+        image_size: 'auto',
+        seed: i.seed,
+        num_images: 1,
+        edit_precision: useMask ? 'high' : 'regular',
+        ...(useMask ? { mask_url: i.maskUrl } : {}),
+        ...(refs.length ? { reference_image_urls: refs } : {}),
+      };
+    },
+  },
   'ideogram-4.5': {
     key: 'ideogram-4.5', label: 'Ideogram 4.5', endpoint: 'ideogram/v4.5/edit', mask: 'black', price: 0.06,
     input: (i) => ({ image_url: i.imageUrl, prompt: prompts.instruction(i.prompt), quality: 'medium',
@@ -527,6 +616,7 @@ export const MODELS: Record<string, EditModel> = {
   'nano-banana-2.1': {
     // charged by tokens: about $0.05 at 1K by the list; 2K is asked for from 2048 px views up (price there taken as twice that, not measured)
     key: 'nano-banana-2.1', label: 'Nano Banana 2.1', endpoint: 'google/nano-banana-2.1/edit', mask: null, price: 0.05, maxStyle: 4, maxRefs: 3,
+    openrouterModel: 'google/gemini-3.1-flash-image-preview', openrouterMaxResolution: '4K', openrouterSupportsSeed: true,
     priceAt: (s) => (s <= 1024 ? 0.05 : s <= 2048 ? 0.1 : 0.2),   // a prop's turnaround sheet is 4096 px: asked for at 4K
     // an instruction model; for a painted place (isPainted) it is sent the caption wording and the film's frames, as the caption models are
     text: (c) => (isPainted(c.wording) ? numbered(prompts.caption(c)) : prompts.instruction(c)),
@@ -536,7 +626,8 @@ export const MODELS: Record<string, EditModel> = {
   },
 
   'flux3': {
-    key: 'flux3', label: 'FLUX 3', endpoint: 'blackforestlabs/flux-3/edit-image', mask: null, price: 0.048,
+    key: 'flux3', label: 'FLUX 3', endpoint: 'blackforestlabs/flux-3/edit-image', mask: null, price: 0.048, maxStyle: 3, maxRefs: 3,
+    openrouterModel: 'black-forest-labs/flux-3-image', openrouterMaxResolution: '2K', openrouterSupportsSeed: false, openrouterSupportsOutputFormat: false,
     input: (i) => ({ prompt: prompts.instruction(i.prompt), image_urls: [i.imageUrl],
       aspect_ratio: '1:1', resolution: '1k', output_format: 'png', enable_prompt_expansion: false }),
   },

@@ -54,6 +54,12 @@ export interface Level {
   playerPaths?: PlayerImportance;
   /** Summary of simulated player-path importance when enabled on load (`paths: true`). */
   paths?: { nodes: number; poses: number; seenShare: number; highRankShare: number; seconds: number };
+  /** Per-label linear RGB base colour extracted from each glTF material's `baseColorFactor`, for `semantic-ao` guide renders. */
+  partBaseColors?: [number, number, number][];
+  /** Per-label glTF PBR scalar priors (`roughness`, `metalness`, and whether the exporter explicitly authored non-default values). */
+  partPbr?: { roughness: number; metalness: number; authored: boolean }[];
+  /** Unified embedded glTF base-colour texture when all/primary meshes share one `baseColorTexture` (preserved for `semantic-ao` guide mode). */
+  baseColorMap?: THREE.Texture;
 }
 
 export interface LevelUnwrap {
@@ -158,14 +164,39 @@ export async function loadLevel(source: string | ArrayBuffer, name = 'level', op
     ? await loader.loadAsync(source)
     : await loader.parseAsync(source, '');
   gltf.scene.updateMatrixWorld(true);
-  const parts: THREE.BufferGeometry[] = [];
-  const labels: string[] = [];
-  const missingUV: string[] = [];
+  const rawMeshes: THREE.Mesh[] = [];
   gltf.scene.traverse((o) => {
     const mesh = o as THREE.Mesh;
-    if (!mesh.isMesh) return;
-    const label = partName(mesh);
-    if (!labels.includes(label)) labels.push(label);
+    if (mesh.isMesh) rawMeshes.push(mesh);
+  });
+  if (!rawMeshes.length) throw new Error('no meshes in the file');
+
+  const resolvedNames = resolveMeshPartNames(rawMeshes);
+  const parts: THREE.BufferGeometry[] = [];
+  const labels: string[] = [];
+  const partBaseColors: [number, number, number][] = [];
+  const rawPartPbr: { roughness: number; metalness: number; present: boolean }[] = [];
+  const missingUV: string[] = [];
+  const seenMaps = new Set<THREE.Texture>();
+
+  rawMeshes.forEach((mesh, mi) => {
+    const label = resolvedNames[mi];
+    let labIdx = labels.indexOf(label);
+    const mat = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
+    const stdMat = mat as THREE.MeshStandardMaterial | undefined;
+    if (stdMat?.map) seenMaps.add(stdMat.map);
+    if (labIdx < 0) {
+      labIdx = labels.length;
+      labels.push(label);
+      const col = stdMat?.color;
+      partBaseColors.push(col ? [col.r, col.g, col.b] : [0.65, 0.65, 0.65]);
+      const hasFactors = stdMat != null && Number.isFinite(stdMat.roughness) && Number.isFinite(stdMat.metalness);
+      rawPartPbr.push({
+        roughness: hasFactors ? THREE.MathUtils.clamp(stdMat!.roughness, 0, 1) : 1,
+        metalness: hasFactors ? THREE.MathUtils.clamp(stdMat!.metalness, 0, 1) : 0,
+        present: hasFactors,
+      });
+    }
     let g = mesh.geometry.clone();
     g.applyMatrix4(mesh.matrixWorld);
     if (g.index) g = g.toNonIndexed();
@@ -179,10 +210,10 @@ export async function loadLevel(source: string | ArrayBuffer, name = 'level', op
       if (k !== 'position' && k !== 'normal' && k !== 'uv' && k !== 'label') g.deleteAttribute(k);
     }
     g.morphAttributes = {};
-    g.setAttribute('label', new THREE.Float32BufferAttribute(new Float32Array(g.getAttribute('position').count).fill(labels.indexOf(label)), 1));
+    g.setAttribute('label', new THREE.Float32BufferAttribute(new Float32Array(g.getAttribute('position').count).fill(labIdx), 1));
     parts.push(g);
   });
-  if (!parts.length) throw new Error('no meshes in the file');
+  const baseColorMap = seenMaps.size === 1 ? [...seenMaps][0] : undefined;
   const geometry = parts.length === 1 ? parts[0] : mergeGeometries(parts, false);
   if (!geometry) throw new Error('could not merge meshes');
   // A file that names nothing (one mesh, one material) still has parts: its connected shapes.
@@ -213,15 +244,40 @@ export async function loadLevel(source: string | ArrayBuffer, name = 'level', op
     tri.setFromAttributeAndIndices(pos, a, b, c);
     area += tri.getArea();
   }
+  const distinctPbrKeys = new Set(rawPartPbr.filter((p) => p.present).map((p) => `${Math.round(p.roughness * 100)}:${Math.round(p.metalness * 100)}`));
+  const hasDistinctPbr = distinctPbrKeys.size > 1;
+  const partPbr = rawPartPbr.map((p) => {
+    if (!p.present) return { roughness: 1, metalness: 0, authored: false };
+    const isGltfDefault = p.roughness >= 0.99 && p.metalness >= 0.99;
+    const isThreeDefault = p.roughness >= 0.99 && p.metalness <= 0.01;
+    const isBlenderDefault = Math.abs(p.roughness - 0.5) < 0.015 && p.metalness <= 0.01;
+    const authored = !isGltfDefault && !isThreeDefault && (!isBlenderDefault || hasDistinctPbr);
+    return { roughness: p.roughness, metalness: p.metalness, authored };
+  });
   return { name, labels, shapes, geometry, bvh, bounds: geometry.boundingBox!.clone(), triangles, surfaceArea: area,
+    partBaseColors, partPbr, ...(baseColorMap ? { baseColorMap } : {}),
     ...(missingUV.length ? { missingUV } : {}) };
 }
 
-/** A readable part name: material name if it isn't a default, else the mesh name, without numeric suffixes. */
-function partName(mesh: THREE.Mesh): string {
-  const mat = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
-  const raw = (mat?.name && !/^(material|default|clay)?[._ -]?\d*$/i.test(mat.name) ? mat.name : mesh.name) || 'surface';
+function cleanPartLabel(raw: string): string {
   return raw.replace(/[._-]\d+$/, '').replace(/[_-]+/g, ' ').trim().toLowerCase() || 'surface';
+}
+
+/**
+ * Resolve readable part names across all meshes in a GLB. Uses non-default material names unless multiple
+ * differently-named semantic meshes share a single unified UV-atlas material (e.g. a Marso/Potemkin single-atlas
+ * prop), in which case each mesh's own semantic name is preserved instead of collapsing all parts into one label.
+ */
+export function resolveMeshPartNames(meshes: readonly Pick<THREE.Mesh, 'name' | 'material'>[]): string[] {
+  const matNames = meshes.map((m) => {
+    const mat = Array.isArray(m.material) ? m.material[0] : m.material;
+    return mat?.name && !/^(material|default|clay)?[._ -]?\d*$/i.test(mat.name) ? cleanPartLabel(mat.name) : '';
+  });
+  const meshNames = meshes.map((m) => (m.name ? cleanPartLabel(m.name) : ''));
+  const uniqueMats = new Set(matNames.filter(Boolean));
+  const uniqueMeshes = new Set(meshNames.filter(Boolean));
+  const sharedSingleAtlasMat = uniqueMats.size === 1 && uniqueMeshes.size > 1;
+  return meshes.map((_, i) => (sharedSingleAtlasMat ? meshNames[i] || matNames[i] : matNames[i] || meshNames[i]) || 'surface');
 }
 
 /** Iterate triangles as (a, b, c, normal, area) in world space. */

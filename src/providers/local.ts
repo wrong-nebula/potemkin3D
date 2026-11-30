@@ -1,12 +1,12 @@
 import { prompts, type EditInput, type EditModel } from './models';
 import type { EditResult } from './fal';
 
-export type ProviderKind = 'fal' | 'local' | 'auto';
-export type ProviderFallback = 'none' | 'fal' | 'local';
+export type ProviderKind = 'fal' | 'openrouter' | 'local' | 'auto';
+export type ProviderFallback = 'none' | 'fal' | 'openrouter' | 'local';
 export type LocalBackend = 'auto' | 'comfyui' | 'diffusers' | 'hunyuan3d' | 'procedural';
 
 export interface ProviderOptions {
-  /** Primary inference route: 'fal' (cloud default), 'local' ($0 local endpoint), or 'auto' (local when reachable, else fal). */
+  /** Primary inference route: 'fal' (cloud default), 'openrouter' (native OpenRouter API), 'local' ($0 local endpoint), or 'auto'. */
   provider?: ProviderKind;
   /** Fallback route when the primary provider fails or is unreachable ('none' by default so local runs stay offline/free). */
   providerFallback?: ProviderFallback;
@@ -20,6 +20,22 @@ export interface ProviderOptions {
   localWorkflow?: Record<string, unknown>;
   /** Route diminishing-return tail views (`plan.budget.localModelTailViews`) to local while keeping hero views on cloud. */
   localTail?: boolean;
+  /** Optional explicit OpenRouter image model slug override (e.g. 'bytedance-seed/seedream-5-5', 'black-forest-labs/flux-3-image-klein'). */
+  openrouterModel?: string;
+  /** Optional explicit OpenRouter vision-language model slug for part naming (default 'google/gemini-2.5-flash'). */
+  openrouterVisionModel?: string;
+  /** Optional OpenRouter API base URL override (default 'https://openrouter.ai/api/v1'). */
+  openrouterUrl?: string;
+  /** Optional bring-your-own OpenRouter API key; when omitted in browser mode, requests use server-side `/api/openrouter/proxy`. */
+  openrouterKey?: string;
+  /** Optional attribution referer sent as `HTTP-Referer` to OpenRouter. */
+  openrouterReferer?: string;
+  /** Optional attribution title sent as `X-Title` to OpenRouter. */
+  openrouterTitle?: string;
+  /** Maximum retry attempts on transient 429/5xx OpenRouter responses (default `3`). */
+  openrouterRetries?: number;
+  /** Base retry delay in milliseconds between OpenRouter attempts (default `1500`). */
+  openrouterRetryDelayMs?: number;
   /** Custom fetch implementation (for Node tests without browser proxy). */
   fetchImpl?: typeof fetch;
 }
@@ -444,6 +460,33 @@ function hashText(s: string): number {
   return h >>> 0;
 }
 
+/** Calls of the simulated remote painter in flight, and those waiting for a slot (benchmarks only). */
+let simulatedInFlight = 0;
+const simulatedQueue: (() => void)[] = [];
+
+/**
+ * Benchmarks only: make the procedural painter behave like a remote API, each call taking
+ * `globalThis.POTEMKIN_PROCEDURAL_LATENCY_MS` and at most `globalThis.POTEMKIN_PROCEDURAL_CONCURRENCY` (0 = no cap)
+ * in flight at once. Both are unset in normal use, when this returns at once.
+ */
+async function simulatedRemoteLatency(signal?: AbortSignal) {
+  const g = globalThis as { POTEMKIN_PROCEDURAL_LATENCY_MS?: number; POTEMKIN_PROCEDURAL_CONCURRENCY?: number };
+  const latency = g.POTEMKIN_PROCEDURAL_LATENCY_MS ?? 0;
+  if (!(latency > 0)) return;
+  const cap = g.POTEMKIN_PROCEDURAL_CONCURRENCY ?? 0;
+  if (cap > 0 && simulatedInFlight >= cap) await new Promise<void>((resolve) => simulatedQueue.push(resolve));
+  simulatedInFlight++;
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const t = setTimeout(resolve, latency);
+      signal?.addEventListener('abort', () => { clearTimeout(t); reject(signal.reason); }, { once: true });
+    });
+  } finally {
+    simulatedInFlight--;
+    simulatedQueue.shift()?.();
+  }
+}
+
 /**
  * Deterministic zero-daemon procedural material painter (`localBackend: 'procedural'`), for offline $0 runs and CI tests
  * when no Python GPU server is running. Preserves already-painted context pixels and synthesizes stone/brick/plaster
@@ -452,6 +495,7 @@ function hashText(s: string): number {
 async function runProceduralEdit(model: EditModel, input: EditInput, signal?: AbortSignal): Promise<EditResult> {
   const t0 = performance.now();
   signal?.throwIfAborted();
+  await simulatedRemoteLatency(signal);
   const { blob } = await dataUrlToBlob(input.imageUrl, signal);
   const srcBmp = await decodeImageBlob(blob);
   const S = input.size;

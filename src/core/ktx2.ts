@@ -13,6 +13,7 @@ import {
   KHR_SUPERCOMPRESSION_ZSTD,
   write,
 } from 'three/examples/jsm/libs/ktx-parse.module.js';
+import { stage } from './profile';
 import { zstdCompress } from './zstd';
 
 export { zstdCompress };
@@ -52,6 +53,30 @@ function linearToSrgbByte(l: number): number {
   return Math.max(0, Math.min(255, Math.round(s * 255)));
 }
 
+/** `srgbToLinear` of every byte, exactly as it computes them. */
+const SRGB_TO_LINEAR = new Float64Array(256);
+for (let c = 0; c < 256; c++) SRGB_TO_LINEAR[c] = srgbToLinear(c);
+
+/**
+ * `linearToSrgbByte` through a table: 4096 buckets over [0, 1], each with the byte at its two ends. Where both ends
+ * agree the byte is that one (the function never decreases); a bucket that straddles a step falls back to the
+ * function itself, so the table gives the very bytes the function does.
+ */
+const L2S_BUCKETS = 4096;
+const L2S_LO = new Uint8Array(L2S_BUCKETS);
+const L2S_HI = new Uint8Array(L2S_BUCKETS);
+for (let b = 0; b < L2S_BUCKETS; b++) {
+  L2S_LO[b] = linearToSrgbByte(b / L2S_BUCKETS);
+  L2S_HI[b] = linearToSrgbByte((b + 1) / L2S_BUCKETS);
+}
+function linearToSrgbByteFast(l: number): number {
+  if (!(l > 0)) return linearToSrgbByte(l);
+  if (l >= 1) return 255;
+  const b = (l * L2S_BUCKETS) | 0;
+  const lo = L2S_LO[b];
+  return lo === L2S_HI[b] ? lo : linearToSrgbByte(l);
+}
+
 export function downsampleMip2x(
   src: Uint8ClampedArray | Uint8Array,
   w: number,
@@ -61,66 +86,72 @@ export function downsampleMip2x(
   const nw = Math.max(1, w >> 1);
   const nh = Math.max(1, h >> 1);
   const dst = new Uint8Array(nw * nh * 4);
+  const lin = SRGB_TO_LINEAR;
   for (let y = 0; y < nh; y++) {
     const sy0 = Math.min(h - 1, y * 2);
     const sy1 = Math.min(h - 1, y * 2 + 1);
-    for (let x = 0; x < nw; x++) {
-      const sx0 = Math.min(w - 1, x * 2);
-      const sx1 = Math.min(w - 1, x * 2 + 1);
-      const indices = [
-        4 * (sy0 * w + sx0),
-        4 * (sy0 * w + sx1),
-        4 * (sy1 * w + sx0),
-        4 * (sy1 * w + sx1),
-      ];
-      const outIdx = 4 * (y * nw + x);
+    const r0 = 4 * sy0 * w, r1 = 4 * sy1 * w;
+    let outIdx = 4 * y * nw;
+    for (let x = 0; x < nw; x++, outIdx += 4) {
+      const sx0 = 4 * Math.min(w - 1, x * 2);
+      const sx1 = 4 * Math.min(w - 1, x * 2 + 1);
+      const i0 = r0 + sx0, i1 = r0 + sx1, i2 = r1 + sx0, i3 = r1 + sx1;
       if (srgb) {
-        let lr = 0, lg = 0, lb = 0, la = 0;
-        for (const k of indices) {
-          lr += srgbToLinear(src[k]);
-          lg += srgbToLinear(src[k + 1]);
-          lb += srgbToLinear(src[k + 2]);
-          la += src[k + 3];
-        }
-        dst[outIdx] = linearToSrgbByte(lr * 0.25);
-        dst[outIdx + 1] = linearToSrgbByte(lg * 0.25);
-        dst[outIdx + 2] = linearToSrgbByte(lb * 0.25);
-        dst[outIdx + 3] = Math.round(la * 0.25);
+        // the same sums, in the same order, as averaging srgbToLinear of each sample
+        dst[outIdx] = linearToSrgbByteFast((lin[src[i0]] + lin[src[i1]] + lin[src[i2]] + lin[src[i3]]) * 0.25);
+        dst[outIdx + 1] = linearToSrgbByteFast((lin[src[i0 + 1]] + lin[src[i1 + 1]] + lin[src[i2 + 1]] + lin[src[i3 + 1]]) * 0.25);
+        dst[outIdx + 2] = linearToSrgbByteFast((lin[src[i0 + 2]] + lin[src[i1 + 2]] + lin[src[i2 + 2]] + lin[src[i3 + 2]]) * 0.25);
+        dst[outIdx + 3] = Math.round((src[i0 + 3] + src[i1 + 3] + src[i2 + 3] + src[i3 + 3]) * 0.25);
       } else {
-        for (let c = 0; c < 4; c++) {
-          dst[outIdx + c] = Math.round((src[indices[0] + c] + src[indices[1] + c] + src[indices[2] + c] + src[indices[3] + c]) * 0.25);
-        }
+        dst[outIdx] = Math.round((src[i0] + src[i1] + src[i2] + src[i3]) * 0.25);
+        dst[outIdx + 1] = Math.round((src[i0 + 1] + src[i1 + 1] + src[i2 + 1] + src[i3 + 1]) * 0.25);
+        dst[outIdx + 2] = Math.round((src[i0 + 2] + src[i1 + 2] + src[i2 + 2] + src[i3 + 2]) * 0.25);
+        dst[outIdx + 3] = Math.round((src[i0 + 3] + src[i1 + 3] + src[i2 + 3] + src[i3 + 3]) * 0.25);
       }
     }
   }
   return { data: dst, width: nw, height: nh };
 }
 
-class BitWriter128 {
-  private readonly bytes: Uint8Array;
-  private readonly base: number;
-  private bitPos = 0;
+/** Scratch for one block: its weights, written by `assignWeights`. */
+const blockWeights = new Uint8Array(16);
 
-  constructor(out: Uint8Array, byteOffset: number) {
-    this.bytes = out;
-    this.base = byteOffset;
-    out.fill(0, byteOffset, byteOffset + 16);
+/** Nearest 3-bit ramp weight to each texel's position along the endpoint line (ties to the lower weight). */
+function assignWeights(block: Uint8Array, e0r: number, e0g: number, e0b: number, e1r: number, e1g: number, e1b: number) {
+  const weights = blockWeights;
+  const dx = e1r - e0r, dy = e1g - e0g, dz = e1b - e0b;
+  const denom = dx * dx + dy * dy + dz * dz;
+  if (denom < 1) {
+    weights.fill(0);
+    return;
   }
-
-  write(value: number, bitCount: number) {
-    let v = value >>> 0;
-    let rem = bitCount;
-    while (rem > 0) {
-      const byteIdx = this.base + (this.bitPos >> 3);
-      const shift = this.bitPos & 7;
-      const take = Math.min(rem, 8 - shift);
-      const mask = (1 << take) - 1;
-      this.bytes[byteIdx] |= (v & mask) << shift;
-      v >>>= take;
-      this.bitPos += take;
-      rem -= take;
+  for (let p = 0; p < 16; p++) {
+    const i = 4 * p;
+    const t64 = ((block[i] - e0r) * dx + (block[i + 1] - e0g) * dy + (block[i + 2] - e0b) * dz) * 64 / denom;
+    // the first weight closest to t64, as a scan over WEIGHTS_3BIT keeping strict improvements finds it: distances
+    // fall to the nearest weight, then rise, so the scan can stop at the first one that is no nearer
+    let bestW = 0, bestDist = t64 < 0 ? -t64 : t64;
+    for (let w = 1; w < 8; w++) {
+      const e = t64 - WEIGHTS_3BIT[w];
+      const d = e < 0 ? -e : e;
+      if (d < bestDist) { bestDist = d; bestW = w; }
+      else break;
     }
+    weights[p] = bestW;
   }
+}
+
+const clampByte = (v: number) => {
+  const r = Math.round(v);
+  return r < 0 ? 0 : r > 255 ? 255 : r;
+};
+
+/** Write 128 bits held as four little-endian 32-bit words into `out[o .. o + 15]`. */
+function putWords(out: Uint8Array, o: number, w0: number, w1: number, w2: number, w3: number) {
+  out[o] = w0 & 255; out[o + 1] = (w0 >>> 8) & 255; out[o + 2] = (w0 >>> 16) & 255; out[o + 3] = w0 >>> 24;
+  out[o + 4] = w1 & 255; out[o + 5] = (w1 >>> 8) & 255; out[o + 6] = (w1 >>> 16) & 255; out[o + 7] = w1 >>> 24;
+  out[o + 8] = w2 & 255; out[o + 9] = (w2 >>> 8) & 255; out[o + 10] = (w2 >>> 16) & 255; out[o + 11] = w2 >>> 24;
+  out[o + 12] = w3 & 255; out[o + 13] = (w3 >>> 8) & 255; out[o + 14] = (w3 >>> 16) & 255; out[o + 15] = w3 >>> 24;
 }
 
 /** Encode a single 4×4 RGBA8 block (64 bytes) into 16 bytes of Khronos UASTC at `out[byteOffset .. byteOffset + 15]`. */
@@ -133,14 +164,9 @@ export function encodeUastcBlock(block: Uint8Array, out: Uint8Array, byteOffset:
       break;
     }
   }
-  const bw = new BitWriter128(out, byteOffset);
   if (solid) {
     // UASTC Mode 8 (void-extent solid RGBA8): 5-bit mode code 0b10111 (23), followed by R8, G8, B8, A8 at bits 5..36.
-    bw.write(0b10111, 5);
-    bw.write(r0, 8);
-    bw.write(g0, 8);
-    bw.write(b0, 8);
-    bw.write(a0, 8);
+    putWords(out, byteOffset, (0b10111 | (r0 << 5) | (g0 << 13) | (b0 << 21) | (a0 << 29)) >>> 0, a0 >>> 3, 0, 0);
     return;
   }
 
@@ -170,7 +196,7 @@ export function encodeUastcBlock(block: Uint8Array, out: Uint8Array, byteOffset:
     const nr = crr * ar + crg * ag + crb * ab;
     const ng = crg * ar + cgg * ag + cgb * ab;
     const nb = crb * ar + cgb * ag + cbb * ab;
-    const len = Math.hypot(nr, ng, nb);
+    const len = Math.sqrt(nr * nr + ng * ng + nb * nb);
     if (len < 1e-8) break;
     ar = nr / len; ag = ng / len; ab = nb / len;
   }
@@ -182,35 +208,15 @@ export function encodeUastcBlock(block: Uint8Array, out: Uint8Array, byteOffset:
     if (p > maxProj) maxProj = p;
   }
 
-  let e0r = Math.max(0, Math.min(255, Math.round(mr + ar * minProj)));
-  let e0g = Math.max(0, Math.min(255, Math.round(mg + ag * minProj)));
-  let e0b = Math.max(0, Math.min(255, Math.round(mb + ab * minProj)));
-  let e1r = Math.max(0, Math.min(255, Math.round(mr + ar * maxProj)));
-  let e1g = Math.max(0, Math.min(255, Math.round(mg + ag * maxProj)));
-  let e1b = Math.max(0, Math.min(255, Math.round(mb + ab * maxProj)));
+  let e0r = clampByte(mr + ar * minProj);
+  let e0g = clampByte(mg + ag * minProj);
+  let e0b = clampByte(mb + ab * minProj);
+  let e1r = clampByte(mr + ar * maxProj);
+  let e1g = clampByte(mg + ag * maxProj);
+  let e1b = clampByte(mb + ab * maxProj);
 
-  const weights = new Uint8Array(16);
-
-  const assignWeights = () => {
-    const dx = e1r - e0r, dy = e1g - e0g, dz = e1b - e0b;
-    const denom = dx * dx + dy * dy + dz * dz;
-    if (denom < 1) {
-      weights.fill(0);
-      return;
-    }
-    for (let p = 0; p < 16; p++) {
-      const i = 4 * p;
-      const t64 = ((block[i] - e0r) * dx + (block[i + 1] - e0g) * dy + (block[i + 2] - e0b) * dz) * 64 / denom;
-      let bestW = 0, bestDist = Infinity;
-      for (let w = 0; w < 8; w++) {
-        const d = Math.abs(t64 - WEIGHTS_3BIT[w]);
-        if (d < bestDist) { bestDist = d; bestW = w; }
-      }
-      weights[p] = bestW;
-    }
-  };
-
-  assignWeights();
+  const weights = blockWeights;
+  assignWeights(block, e0r, e0g, e0b, e1r, e1g, e1b);
 
   // Closed-form linear least-squares endpoint refinement given quantized 3-bit weights
   let saa = 0, sab = 0, sbb = 0;
@@ -227,57 +233,86 @@ export function encodeUastcBlock(block: Uint8Array, out: Uint8Array, byteOffset:
   const det = saa * sbb - sab * sab;
   if (det > 1e-4) {
     const inv = 1 / det;
-    e0r = Math.max(0, Math.min(255, Math.round((sbb * sar - sab * sbr) * inv)));
-    e1r = Math.max(0, Math.min(255, Math.round((saa * sbr - sab * sar) * inv)));
-    e0g = Math.max(0, Math.min(255, Math.round((sbb * sag - sab * sbg) * inv)));
-    e1g = Math.max(0, Math.min(255, Math.round((saa * sbg - sab * sag) * inv)));
-    e0b = Math.max(0, Math.min(255, Math.round((sbb * sabCh - sab * sbbCh) * inv)));
-    e1b = Math.max(0, Math.min(255, Math.round((saa * sbbCh - sab * sabCh) * inv)));
-    assignWeights();
+    e0r = clampByte((sbb * sar - sab * sbr) * inv);
+    e1r = clampByte((saa * sbr - sab * sar) * inv);
+    e0g = clampByte((sbb * sag - sab * sbg) * inv);
+    e1g = clampByte((saa * sbg - sab * sag) * inv);
+    e0b = clampByte((sbb * sabCh - sab * sbbCh) * inv);
+    e1b = clampByte((saa * sbbCh - sab * sabCh) * inv);
+    assignWeights(block, e0r, e0g, e0b, e1r, e1g, e1b);
   }
 
   // Anchor weight w[0] is encoded in 2 bits (MSB implicitly 0 -> 0..3); swap endpoints if w[0] >= 4.
   if (weights[0] >= 4) {
-    [e0r, e1r] = [e1r, e0r];
-    [e0g, e1g] = [e1g, e0g];
-    [e0b, e1b] = [e1b, e0b];
+    let t = e0r; e0r = e1r; e1r = t;
+    t = e0g; e0g = e1g; e1g = t;
+    t = e0b; e0b = e1b; e1b = t;
     for (let p = 0; p < 16; p++) weights[p] = 7 - weights[p];
   }
 
-  // UASTC Mode 5: 4-bit mode code 0b1011 (11) + 16 hint bits + R0,R1,G0,G1,B0,B1 + 2-bit w[0] + 15 × 3-bit w[1..15].
-  bw.write(0b1011, 4);
-  bw.write(0, 16);
-  bw.write(e0r, 8); bw.write(e1r, 8);
-  bw.write(e0g, 8); bw.write(e1g, 8);
-  bw.write(e0b, 8); bw.write(e1b, 8);
-  bw.write(weights[0] & 0x3, 2);
-  for (let p = 1; p < 16; p++) bw.write(weights[p] & 0x7, 3);
+  // UASTC Mode 5: 4-bit mode code 0b1011 (11) at bits 0..3, 16 hint bits (zero) at 4..19, R0,R1,G0,G1,B0,B1 at
+  // 20..67, 2-bit w[0] at 68..69, then 15 x 3-bit w[1..15] at 70..114.
+  const w0 = (0b1011 | (e0r << 20) | ((e1r & 0xf) << 28)) >>> 0;
+  const w1 = ((e1r >>> 4) | (e0g << 4) | (e1g << 12) | (e0b << 20) | ((e1b & 0xf) << 28)) >>> 0;
+  // bits 64.. : e1b high nibble (64..67), w[0] (68..69), w[1..15] from bit 70 on
+  let lo = (e1b >>> 4) | ((weights[0] & 3) << 4);   // bits 64..69 of the block
+  let hi = 0;                                          // bits 96..127
+  let bit = 6;                                         // next bit within the 64..127 half
+  for (let p = 1; p < 16; p++) {
+    const v = weights[p] & 7;
+    if (bit + 3 <= 32) lo |= v << bit;
+    else if (bit >= 32) hi |= v << (bit - 32);
+    else { lo |= v << bit; hi |= v >>> (32 - bit); }
+    bit += 3;
+  }
+  putWords(out, byteOffset, w0, w1, lo >>> 0, hi >>> 0);
 }
 
 export function encodeUastcLevel(rgba: Uint8ClampedArray | Uint8Array, width: number, height: number): Uint8Array {
   const bx = Math.max(1, Math.ceil(width / 4));
   const by = Math.max(1, Math.ceil(height / 4));
   const out = new Uint8Array(bx * by * 16);
-  const block = new Uint8Array(64);
+  encodeUastcRows(rgba, width, height, 0, by, out, 0);
+  return out;
+}
 
-  for (let gy = 0; gy < by; gy++) {
-    for (let gx = 0; gx < bx; gx++) {
-      for (let py = 0; py < 4; py++) {
-        const sy = Math.min(height - 1, gy * 4 + py);
-        for (let px = 0; px < 4; px++) {
-          const sx = Math.min(width - 1, gx * 4 + px);
-          const sOff = 4 * (sy * width + sx);
-          const dOff = 4 * (py * 4 + px);
-          block[dOff] = rgba[sOff];
-          block[dOff + 1] = rgba[sOff + 1];
-          block[dOff + 2] = rgba[sOff + 2];
-          block[dOff + 3] = rgba[sOff + 3];
+/**
+ * UASTC blocks of block rows `[gy0, gy1)` of a `width` x `height` RGBA8 image, written to `out` from `outOffset`
+ * (16 bytes a block, row by row). Blocks are encoded independently, so bands of rows can be encoded apart (in
+ * workers) and laid side by side: the bytes are the same as `encodeUastcLevel`'s.
+ */
+export function encodeUastcRows(rgba: Uint8ClampedArray | Uint8Array, width: number, height: number, gy0: number, gy1: number,
+  out: Uint8Array, outOffset: number): void {
+  const bx = Math.max(1, Math.ceil(width / 4));
+  const block = new Uint8Array(64);
+  let dst = outOffset;
+  for (let gy = gy0; gy < gy1; gy++) {
+    const fullRows = gy * 4 + 3 < height;
+    for (let gx = 0; gx < bx; gx++, dst += 16) {
+      if (fullRows && gx * 4 + 3 < width) {
+        // interior block: four runs of 16 bytes
+        let d = 0;
+        for (let py = 0; py < 4; py++) {
+          let sOff = 4 * ((gy * 4 + py) * width + gx * 4);
+          for (let k = 0; k < 16; k++) block[d++] = rgba[sOff++];
+        }
+      } else {
+        for (let py = 0; py < 4; py++) {
+          const sy = Math.min(height - 1, gy * 4 + py);
+          for (let px = 0; px < 4; px++) {
+            const sx = Math.min(width - 1, gx * 4 + px);
+            const sOff = 4 * (sy * width + sx);
+            const dOff = 4 * (py * 4 + px);
+            block[dOff] = rgba[sOff];
+            block[dOff + 1] = rgba[sOff + 1];
+            block[dOff + 2] = rgba[sOff + 2];
+            block[dOff + 3] = rgba[sOff + 3];
+          }
         }
       }
-      encodeUastcBlock(block, out, (gy * bx + gx) * 16);
+      encodeUastcBlock(block, out, dst);
     }
   }
-  return out;
 }
 
 /** Encode an RGBA8 buffer into a Khronos KTX 2.0 UASTC container (`image/ktx2`). */
@@ -300,13 +335,13 @@ export function encodeUastcKtx2(
   let curData: Uint8ClampedArray | Uint8Array = rgba;
   let cw = width, ch = height;
   while (true) {
-    const encoded = encodeUastcLevel(curData, cw, ch);
+    const encoded = stage('ktx2.uastc', () => encodeUastcLevel(curData, cw, ch));
     levels.push({
-      levelData: supercompress ? zstdCompress(encoded) : encoded,
+      levelData: supercompress ? stage('ktx2.zstd', () => zstdCompress(encoded)) : encoded,
       uncompressedByteLength: encoded.byteLength,
     });
     if (!mipmaps || (cw === 1 && ch === 1)) break;
-    const next = downsampleMip2x(curData, cw, ch, srgb);
+    const next = stage('ktx2.mip', () => downsampleMip2x(curData, cw, ch, srgb));
     curData = next.data;
     cw = next.width;
     ch = next.height;

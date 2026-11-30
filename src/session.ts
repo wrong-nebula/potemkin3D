@@ -1,6 +1,6 @@
 /* Modified from Patch Trompe by the Potemkin contributors; see NOTICE and PROVENANCE.md. */
 import * as THREE from 'three';
-import { INDOOR, INDOOR_SOFT, OUTDOOR, OVERCAST, type Lighting } from './core/clay';
+import { INDOOR, INDOOR_SOFT, OUTDOOR, OVERCAST, STUDIO, type GuideMode, type Lighting } from './core/clay';
 import { aoImage, bakeAo, bentNormalImage, decodeBentNormalImage, withOcclusion, type AoOptions } from './core/ao';
 import { Engine } from './core/engine';
 import { exportGlb, type ExportOptions } from './core/export';
@@ -10,13 +10,20 @@ import { buildAlignedMaps, validateAlignedSource, type AlignedMapSource } from '
 import { suggestMaterialPreset, validateMaterialAssignments, type MaterialAssignments } from './core/material-presets';
 import { Gpu, floatTarget } from './core/gpu';
 import { toBlob, urlToRGBA } from './core/image';
-import { runPipeline, type PipelineEvent, type PipelineOptions, type RunRecord, type ViewRecord, loadStyleImages } from './core/pipeline';
+import { runPipeline, runPoseRankedCleanupPass, type CovisCleanupSummary, type PipelineEvent, type PipelineOptions, type RunRecord, type ViewRecord, loadStyleImages } from './core/pipeline';
 import { DEFAULT_PLAN, plan as makePlan, samplePlayerPoints, surfaceOf, type Plan, type PlanOptions } from './core/planner';
 import { cutIslands, islandLimit, layoutHash, nearScaled, pagedLayout, seenCells, seenDistance, seenLayout, seenShare, seenTriangles, stripLayout } from './core/layout';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { attachKtx2Loader } from './core/ktx2';
+import { stage, stageAsync } from './core/profile';
 import { fillColours } from './core/finish';
 import { backProjectView, consolidateViews, type ConsolidateOptions, type ProjectedAtlasView } from './core/consolidate';
+import {
+  buildObliqueCeilingGuard,
+  buildSilhouetteEdgeGuardMask,
+  detectViewPartOutliers,
+  type ViewPartOutlier,
+} from './core/decision-gate';
 import { refineUvAtlas, type UvRefineOptions } from './core/uv-refine';
 import { buildViewLatentProjection, decodeRgbLatentAtlas, runSequentialInterlacedSampler, type ViewLatentProjection } from './core/texfusion';
 import { bakeGaussianFieldToAtlas, fitSurfaceGaussianField, renderNovelGaussianView, runImportanceGatedSdsPolish } from './core/gaussian-field';
@@ -50,7 +57,7 @@ import { Viewer, type WeightOverlay } from './core/viewer';
  */
 const PROP_DETAIL = 20, NOTE_DETAIL = 20;
 
-export const LIGHTING: Record<string, Lighting> = { outdoor: OUTDOOR, overcast: OVERCAST, indoor: INDOOR, 'indoor-soft': INDOOR_SOFT };
+export const LIGHTING: Record<string, Lighting> = { outdoor: OUTDOOR, overcast: OVERCAST, indoor: INDOOR, 'indoor-soft': INDOOR_SOFT, studio: STUDIO };
 
 /** One loaded level with its engine and viewer: the object both the UI and the headless API drive. */
 export class Session {
@@ -91,11 +98,12 @@ export class Session {
    */
   async load(source: string | ArrayBuffer, name: string, lighting: Lighting = OUTDOOR, atlasSize = 4096, viewSize = 2048,
     layout: 'file' | 'seen' | 'near' = 'file', area?: number[], pages = 1, unwrap: 'auto' | 'always' | 'off' = 'auto', cavity = 0, weights = false,
-    mode: 'auto' | 'level' | 'object' = 'auto', paths = false) {
+    mode: 'auto' | 'level' | 'object' = 'auto', paths = false, guide: GuideMode = 'clay') {
     if (cavity && !(cavity > 0 && cavity < 1)) throw new Error(`cavity is the smallest scale for an enclosed island, between 0 and 1, not ${cavity}`);
     if (cavity && layout === 'file') throw new Error("cavity needs a layout that is packed again: 'seen' or 'near'");
     this.viewer?.dispose();
     this.engine?.dispose();
+    this.level?.baseColorMap?.dispose();
     this.level?.geometry.dispose();
     this.projectionSet = false;
     this.seenAt512 = undefined;
@@ -216,16 +224,40 @@ export class Session {
       const l = this.packOverPages(this.level.geometry.getAttribute('uv').array, grid, sw?.faceClass);
       this.level.pages = { grid, gain: l.gain, islands: l.islands, fill: l.fill, cut: l.cut, pieces: l.pieces, hash: layoutHash(l.uv), seconds: (performance.now() - t0) / 1000 };
     }
-    this.engine = new Engine(this.gpu, this.level, { lighting, atlasSize, atlasPages: pages, viewSize });
+    this.engine = new Engine(this.gpu, this.level, { lighting, atlasSize, atlasPages: pages, viewSize, guide });
     this.viewer = new Viewer(this.engine, this.canvas);
     this.plan = undefined;
     this.record = undefined;
-    return { triangles: this.level.triangles, area: Math.round(this.level.surfaceArea), mode: this.level.mode,
+    return { triangles: this.level.triangles, area: Math.round(this.level.surfaceArea), mode: this.level.mode, guide: this.engine.clay.guideMode,
       ...(uvHealthInfo ? { uvHealth: uvHealthInfo } : {}), ...(this.level.unwrap ? { unwrap: this.level.unwrap } : {}),
       ...(this.level.weights ? { weights: this.level.weights } : {}),
       ...(this.level.paths ? { paths: this.level.paths } : {}),
       ...(this.level.layout ? { layout: this.level.layout } : {}),
       ...(this.level.pages ? { pages: { ...this.level.pages, size: atlasSize } } : {}) };
+  }
+
+  /** Switch unpainted guide rendering between plain `'clay'` and `'semantic-ao'` (optionally binding an external guide texture URL). */
+  async setGuide(mode: GuideMode, opts: { textureUrl?: string; applyAo?: boolean } = {}) {
+    if (!this.engine) throw new Error('load a level first');
+    let map: THREE.Texture | null | undefined;
+    if (opts.textureUrl) {
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      await new Promise<void>((res, rej) => {
+        img.onload = () => res();
+        img.onerror = () => rej(new Error(`failed to load guide texture: ${opts.textureUrl}`));
+        img.src = opts.textureUrl!;
+      });
+      map = new THREE.Texture(img);
+      map.flipY = false;
+      map.colorSpace = THREE.SRGBColorSpace;
+      map.needsUpdate = true;
+    } else if (mode === 'clay') {
+      map = null;
+    }
+    this.engine.options.guide = mode;
+    this.engine.clay.setGuide(mode, { ...(map !== undefined ? { map } : {}), ...(opts.applyAo !== undefined ? { applyAo: opts.applyAo } : {}) });
+    return { guide: this.engine.clay.guideMode, hasMap: Boolean(this.engine.clay.material.map) };
   }
 
   /** Compute (once per triangle set) and return the simulated player-path importance map for the loaded level. */
@@ -470,9 +502,10 @@ export class Session {
       roughnessBase: current ? .88 : .92,
     };
     if (source.layoutHash !== layoutHash(this.level.geometry.getAttribute('uv').array)) throw new Error('The material maps belong to another UV layout');
-    const built = buildAlignedMaps(source, engine.atlas.texelGeometry(source.size), this.level.labels, selected, current?.strength ?? 1);
+    const toksvigStrength = current?.toksvigStrength ?? 1;
+    const built = buildAlignedMaps(source, engine.atlas.texelGeometry(source.size), this.level.labels, selected, current?.strength ?? 1, toksvigStrength);
     engine.materialPresets = selected;
-    engine.pbr = { ...built, source, size: source.size, strength: current?.strength ?? 1,
+    engine.pbr = { ...built, source, size: source.size, strength: current?.strength ?? 1, toksvigStrength,
       tiles: current?.tiles ?? 0, cost: current?.cost ?? 0, seconds: current?.seconds ?? 0 };
     this.viewer.setPbr(engine.pbr); this.viewer.syncMaterialResponses();
     if (this.record) this.record.pbr = pbrMetadata(engine.pbr);
@@ -494,7 +527,7 @@ export class Session {
       edgeWear: source.edgeWear?.slice(),
     };
     const built = buildAlignedMaps(owned, this.engine.atlas.texelGeometry(source.size), this.level.labels, this.engine.materialPresets);
-    this.engine.pbr = { ...built, source: owned, size: source.size, tiles: 0, cost: 0, seconds: 0, strength: 1 };
+    this.engine.pbr = { ...built, source: owned, size: source.size, tiles: 0, cost: 0, seconds: 0, strength: 1, toksvigStrength: 1 };
     this.viewer.setPbr(this.engine.pbr);
     if (this.record) this.record.pbr = pbrMetadata(this.engine.pbr);
   }
@@ -523,7 +556,7 @@ export class Session {
   async nameParts(look: string, onProgress?: (done: number, total: number) => void) {
     if (!this.engine) throw new Error('load a level first');
     this.abort = new AbortController();
-    return nameParts(this.engine, look, {}, onProgress, this.abort.signal);
+    return nameParts(this.engine, look, {}, onProgress, this.abort.signal, this.runProvider());
   }
 
   setPartName(part: number, name: string) {
@@ -545,7 +578,7 @@ export class Session {
   private addSky(v: { spec: ViewSpec; model: string; comp: Uint8ClampedArray }) {
     // only views whose model painted the whole frame: masked fills leave the clay sky as it was
     if (v.spec.kind === 'roof' || MODELS[v.model]?.mask) return;
-    this.viewer!.sky.addView(v.spec, v.comp, this.engine!.geometryMask(v.spec), this.engine!.size);
+    stage('view.sky', () => this.viewer!.sky.addView(v.spec, v.comp, this.engine!.geometryMask(v.spec), this.engine!.size));
   }
 
   /** Textured GLB of the level (unlit material with the baked texture). */
@@ -559,6 +592,10 @@ export class Session {
       localModel: src.localModel,
       localWorkflow: src.localWorkflow,
       localTail: src.localTail,
+      openrouterModel: src.openrouterModel,
+      openrouterVisionModel: src.openrouterVisionModel,
+      openrouterUrl: src.openrouterUrl,
+      openrouterKey: src.openrouterKey,
     } : undefined);
   }
 
@@ -715,7 +752,7 @@ export class Session {
    *   faces of these parts and not on the floor players walk on; `reuse`: lay the run's tiles again (other span, patch
    *   size or dirt) without painting new ones; `reference: false`: don't show the model a still of the painted ground
    */
-  async ground(opts: Partial<GroundOptions> & { style?: string; only?: string[]; seed?: number; reuse?: boolean; reference?: boolean } = {},
+  async ground(opts: Partial<GroundOptions> & { style?: string; only?: string[]; seed?: number; reuse?: boolean; reference?: boolean; model?: string } = {},
     onProgress?: (message: string) => void, saveAs?: string) {
     const e = this.engine, record = this.record;
     if (!e || !record) throw new Error('paint or load a run first');
@@ -728,7 +765,8 @@ export class Session {
     if (opts.reuse && !this.groundTiles?.length) throw new Error('this run has no ground tiles to lay again');
     if (!opts.reuse) {
       this.abort = new AbortController();
-      const model = MODELS['flux3-klein'];
+      const chosenKey = opts.model ?? (record.options.firstModel?.startsWith('ideogram-4.6') ? record.options.firstModel : 'flux3-klein');
+      const model = MODELS[chosenKey] ?? MODELS['flux3-klein'];
       size = 2048;
       const count = THREE.MathUtils.clamp(Math.round(o.tiles), 1, 3);
       // plain gray with a little grain: there is nothing in it for the model to keep but the framing
@@ -751,7 +789,7 @@ export class Session {
           : { imageUrl: toDataUrl(tiles[0], size, size, 'image/jpeg', 0.92), prompt: { ...prompt, variant: TILE_VARIANTS[k] ?? '' }, seed: seed + k, size },
         this.abort.signal, prov);
         tiles.push(bitmapToRGBA(r.image, size, size));
-        if (r.providerUsed !== 'local') paid += priceOf(model, size);
+        if (r.providerUsed !== 'local') paid += r.cost ?? priceOf(model, size);
       }
       this.groundTiles = matchTiles(tiles);
       files = this.groundTiles.map((_, k) => `ground_${k}.png`);
@@ -901,7 +939,7 @@ export class Session {
       if (!seen?.well) { onProgress?.(`"${note.text}": its spot cannot be seen whole from above, left out`); continue; }
       onProgress?.(`ground note: ${note.text}`);
       const prompt = groundNotePrompt(record.options.floorStyle);
-      const r = await routeEdit({ ...model, input: (i) => ({ ...model.input(i), prompt }) },
+      const r = await routeEdit({ ...model, text: () => prompt, input: (i) => ({ ...model.input(i), prompt }) },
         { imageUrl: toDataUrl(drawNotes(state, S, [seen]), S, S, 'image/jpeg', 0.95), prompt: { look: '', roofLook: '', parts: '', mode: 'floor', floor: true }, seed: 7, size: S }, this.abort.signal, this.runProvider());
       const gen = bitmapToRGBA(r.image, S, S);
       const ground = new Uint8Array(S * S);
@@ -914,7 +952,7 @@ export class Session {
         await this.put(saveAs, file.replace('.png', '_gen.jpg'), await toBlob(gen, S, S, 'image/jpeg', 0.9));
       }
       e.paint(spec, comp, NOTE_DETAIL);
-      const price = r.providerUsed === 'local' ? 0 : priceOf(model, S);
+      const price = r.providerUsed === 'local' ? 0 : (r.cost ?? priceOf(model, S));
       record.cost += price;
       record.groundNotes = [...(record.groundNotes ?? []).filter((n) => n.file !== file), { text: note.text, spec, file, price }];
       done.push({ text: note.text, seconds: r.seconds, price });
@@ -1012,7 +1050,7 @@ export class Session {
       const r = await generateView(p, S, o.seed + index, o.feather, this.abort.signal, undefined, undefined, undefined, undefined, this.runProvider());
       const detail = NOTE_DETAIL * Math.max(1, region.again ?? 1);
       e.paint(spec, r.comp, detail);
-      const price = r.providerUsed === 'local' ? 0 : priceOf(model, S);
+      const price = r.providerUsed === 'local' ? 0 : (r.cost ?? priceOf(model, S));
       const view: ViewRecord = { index, wave: Math.max(-1, ...record.views.map((v) => v.wave)) + 1, spec, model: model.key, provider: r.providerUsed, first: false,
         unknownFraction: pixels / (S * S), prompt: promptText(p), left: r.left, seconds: r.seconds, price, detail, notes: [region.text ?? `repair: ${names}`],
         clay: p.clay, state: p.sent ?? p.state, edit: p.edit, gen: r.gen, comp: r.comp, coverage: e.atlas.coverage(), predicted: 0 };
@@ -1140,10 +1178,10 @@ export class Session {
         const paid = !!saveAs && (await Promise.all(panels.map(({ p }) => fetch(`/runs/${saveAs}/view_${p.spec.id}_gen.jpg`, { method: 'HEAD' })
           .then((res) => res.ok && (res.headers.get('content-type') ?? '').startsWith('image/'), () => false)))).every(Boolean);
         if (paid) onProgress?.(`${name}: its ${n} sides are on disk from a pass that was cut short`);
-        const r = paid ? undefined : await routeEdit({ ...model, input: (i) => ({ ...model.input(i), prompt }) },
+        const r = paid ? undefined : await routeEdit({ ...model, text: () => prompt, input: (i) => ({ ...model.input(i), prompt }) },
           { imageUrl: sheet.toDataURL('image/jpeg', 0.93), ...(film?.length ? { styleUrls: film } : {}), prompt: { look: '', roofLook: '', parts: '', mode: 'fill', floor: false }, seed: o.seed, size: 2 * S }, this.abort.signal, this.runProvider());
         const big = r && bitmapToRGBA(r.image, 2 * S, 2 * S);
-        const price = r?.providerUsed === 'local' ? 0 : (priceOf(model, 2 * S) + (film?.length ?? 0) * (model.imagePrice ?? 0)) / n;
+        const price = r?.providerUsed === 'local' ? 0 : (r?.cost ?? (priceOf(model, 2 * S) + (film?.length ?? 0) * (model.imagePrice ?? 0))) / n;
         for (const [k, { p, mask, pixels }] of panels.entries()) {
           const ox = (k % 2) * S, oy = Math.floor(k / 2) * S;
           const gen = big ? new Uint8ClampedArray(4 * S * S) : await urlToRGBA(`/runs/${saveAs}/view_${p.spec.id}_gen.jpg`, S, S);
@@ -1208,7 +1246,7 @@ export class Session {
         onProgress?.(`${name}: angle ${mine.length + 1} of ${cams.length}`);
         const r = await generateView(p, S, o.seed + index, o.feather, this.abort.signal, undefined, undefined, refs, undefined, this.runProvider());
         e.paint(spec, r.comp, PROP_DETAIL);
-        const price = r.providerUsed === 'local' ? 0 : priceOf(model, S) + refs.length * REFERENCE_PRICE;
+        const price = r.providerUsed === 'local' ? 0 : (r.cost ?? (priceOf(model, S) + refs.length * REFERENCE_PRICE));
         const view: ViewRecord = { index, wave: Math.max(-1, ...record.views.map((v) => v.wave)) + 1, spec, model: model.key, provider: r.providerUsed, first: false,
           unknownFraction: pixels / (S * S), prompt: promptText(p), left: r.left, seconds: r.seconds, price, detail: PROP_DETAIL, notes: [name],
           clay: p.clay, state: p.sent, edit: p.edit, gen: r.gen, comp: r.comp, coverage: e.atlas.coverage(), predicted: 0 };
@@ -1655,6 +1693,207 @@ export class Session {
   }
 
   /**
+   * AVM Pose-Ranked Co-Visibility Cleanup Pass (`core/avm.ts`): automatically picks up to `maxViews` (default `2`)
+   * extra views targeting the largest remaining unpainted or grazing-angle surfaces (under stair landings, recessed
+   * reveals), ranked by deficit area × paintability × pose co-visibility with already-painted anchor views. Pass
+   * `dry: true` to inspect target cameras and expected deficit coverage at $0 cost.
+   */
+  async covisCleanup(
+    opts: { maxViews?: number; grazingAbs?: number; minDeficitShare?: number; singleImageLock?: boolean; dry?: boolean } = {},
+    onProgress?: (message: string) => void,
+    saveAs?: string,
+  ): Promise<CovisCleanupSummary> {
+    const e = this.engine, r = this.record;
+    if (!e || !r) throw new Error('paint or load a run first');
+    const plan = this.plan ?? r.plan;
+    this.abort = new AbortController();
+    const o: PipelineOptions = { ...DEFAULT_PIPELINE, ...r.options, ...this.runProvider() };
+    const t0 = performance.now();
+    const res = await runPoseRankedCleanupPass(e, plan, r.views, o, {
+      maxViews: opts.maxViews ?? 2,
+      grazingAbs: opts.grazingAbs,
+      minDeficitShare: opts.minDeficitShare,
+      singleImageLock: opts.singleImageLock ?? true,
+      dry: opts.dry,
+      signal: this.abort.signal,
+      t0,
+      costSoFar: () => r.cost,
+      onEvent: (ev) => {
+        if (ev.type === 'check') onProgress?.(ev.message);
+        if (ev.type === 'error') onProgress?.(`co-vis cleanup view ${ev.index} failed: ${ev.message}`);
+      },
+      onViewAdded: (view, paidPrice) => {
+        r.views.push(view);
+        r.cost += paidPrice;
+        if (saveAs) {
+          this.saving = this.saving.then(async () => {
+            await this.saveView(saveAs, view);
+            await this.put(saveAs, 'run.json', JSON.stringify(this.meta(r, true), null, 1));
+          }).catch((err) => console.warn(`saving cleanup view ${view.index} failed: ${(err as Error).message}`));
+        }
+      },
+    });
+    if (!opts.dry && res.views.length > 0) {
+      r.covisCleanup = res.summary;
+      r.seconds += (performance.now() - t0) / 1000;
+      this.clearPbr();
+      if (r.ground) this.layGround();
+      if (r.finished) this.finish();
+      this.viewer?.setMode('textured');
+      if (saveAs) await this.saveRun(saveAs);
+    }
+    return res.summary;
+  }
+
+  /**
+   * Layer 3 Misprojection Healer (`core/decision-gate.ts`): detects per-`(view, part)` consensus outliers (e.g., a
+   * rogue view that painted floor tiles onto a marble fountain or warped an upper parapet arch) and whole-view 3DGS
+   * outliers at $0 cost, replays every view cleanly onto the full-resolution atlas with bad `(view, part)` pairs,
+   * depth-silhouette halos, and shallow oblique ceiling smears withheld, then re-runs MRF + Screened-Poisson
+   * consolidation.
+   */
+  async heal(opts: {
+    size?: number;
+    outlierRatio?: number;
+    minRmse?: number;
+    silhouetteGuardPx?: number;
+    ceilingMinCos?: number;
+    consolidate?: boolean;
+  } = {}) {
+    const e = this.engine, r = this.record;
+    if (!e || !r) throw new Error('paint or load a run first');
+    const t0 = performance.now();
+    const s = Math.min(e.atlas.size, opts.size ?? 512);
+    const dSize = Math.min(256, e.size);
+    const { pos, nrm } = e.atlas.texelGeometry(s);
+    const covered: number[] = [];
+    for (let i = 0; i < s * s; i++) if (nrm[4 * i + 3] > 0.5) covered.push(i);
+    const coveredIdx = Int32Array.from(covered);
+
+    const depthCfg = e.atlas.depthCfg;
+    const depthRt = floatTarget(dSize, dSize, { count: 3, depth: true });
+    const projected: ProjectedAtlasView[] = [];
+    const specs: import('./core/views').ViewSpec[] = [];
+    const recIdx: number[] = [];
+    try {
+      r.views.forEach((v, idx) => {
+        if (!v.comp?.length) return;
+        e.views.renderGeometry(makeCamera(v.spec), depthRt);
+        const gPos = e.gpu.readF32(depthRt, 0, true);
+        const gNrm = e.gpu.readF32(depthRt, 1, true);
+        projected.push(backProjectView(pos, nrm, s, coveredIdx, v.spec, gPos, dSize, v.comp, e.size, {
+          detail: v.detail ?? 1, minCos: e.options.minCos, frameMargin: e.options.frameMargin,
+          gNrm, depthRel: depthCfg.consDepthRel, depthAbs: depthCfg.consDepthAbs,
+          zBiasAbs: depthCfg.consZBiasAbs, zBiasRel: depthCfg.consZBiasRel,
+        }));
+        specs.push(v.spec);
+        recIdx.push(idx);
+      });
+    } finally {
+      depthRt.dispose();
+    }
+
+    const consensus = detectViewPartOutliers(projected, pos, nrm, e.level.labels, {
+      outlierRatio: opts.outlierRatio ?? 1.45,
+      minRmse: opts.minRmse ?? 22,
+    });
+
+    // Also include whole-view SH-1 Surface Gaussian outliers when >= 3 views exist
+    const dropViewSet = new Set<number>(consensus.dropViews.map((j) => recIdx[j]));
+    if (projected.length >= 3) {
+      const gf = fitSurfaceGaussianField(projected, specs, pos, nrm, s, { stride: Math.max(2, Math.round(s / 64)) });
+      for (const j of gf.consistency.outlierViews) {
+        if (recIdx[j] > 0) dropViewSet.add(recIdx[j]);
+      }
+    }
+
+    const dropViewParts: ViewPartOutlier[] = consensus.dropViewParts.map((dp) => ({
+      ...dp,
+      view: recIdx[dp.view],
+    }));
+    const dropPartsByView = new Map<number, Set<number>>();
+    for (const dp of dropViewParts) {
+      let set = dropPartsByView.get(dp.view);
+      if (!set) { set = new Set(); dropPartsByView.set(dp.view, set); }
+      set.add(dp.part);
+    }
+
+    // Cleanly replay all recorded views onto the full-res atlas while masking out bad (view, part) pairs,
+    // whole-view outliers, depth-silhouette halos, and shallow oblique ceiling smears!
+    const S = e.size;
+    const guardPx = Math.round(((opts.silhouetteGuardPx ?? 4) * S) / 1024);
+    const ceilingMinCos = opts.ceilingMinCos ?? 0.38;
+    e.atlas.reset();
+    let maskedPixelsTotal = 0;
+
+    for (let idx = 0; idx < r.views.length; idx++) {
+      const v = r.views[idx];
+      if (!v.comp?.length || dropViewSet.has(idx)) continue;
+      e.views.renderGeometry(makeCamera(v.spec));
+      const g = e.readGeometry();
+      const geom = new Uint8Array(S * S);
+      const depth = new Float32Array(S * S);
+      const cos = new Float32Array(S * S);
+      for (let i = 0; i < S * S; i++) {
+        if (g.nrm[4 * i + 3] < 0.5) continue;
+        geom[i] = 1;
+        depth[i] = g.pos[4 * i + 3];
+        const dx = v.spec.position[0] - g.pos[4 * i];
+        const dy = v.spec.position[1] - g.pos[4 * i + 1];
+        const dz = v.spec.position[2] - g.pos[4 * i + 2];
+        cos[i] = Math.abs(g.nrm[4 * i] * dx + g.nrm[4 * i + 1] * dy + g.nrm[4 * i + 2] * dz) / (Math.hypot(dx, dy, dz) || 1);
+      }
+      const silGuard = buildSilhouetteEdgeGuardMask(depth, geom, S, S, {
+        radiusPx: guardPx,
+        depthJump: depthCfg.gateDepthJump,
+        minDepthStep: depthCfg.gateMinDepthStep,
+        nrm: g.nrm,
+      });
+      const ceilGuard = buildObliqueCeilingGuard(g.nrm, cos, geom, ceilingMinCos);
+      const badParts = dropPartsByView.get(idx);
+
+      const cleanComp = new Uint8ClampedArray(v.comp);
+      for (let i = 0; i < S * S; i++) {
+        if (!cleanComp[4 * i + 3]) continue;
+        const pid = g.nrm[4 * i + 3] >= 0.5 ? Math.round(g.nrm[4 * i + 3]) - 1 : -1;
+        if ((badParts && pid >= 0 && badParts.has(pid)) || silGuard[i] || ceilGuard[i]) {
+          cleanComp[4 * i + 3] = 0;
+          maskedPixelsTotal++;
+        }
+      }
+      e.paint(v.spec, cleanComp, v.detail);
+    }
+
+    const dropViews = [...dropViewSet].sort((a, b) => a - b);
+    let consRes: import('./core/consolidate').ConsolidateResult | undefined;
+    if (opts.consolidate !== false && r.views.length >= 2) {
+      consRes = consolidateViews(e, r.views, {
+        size: Math.min(1024, e.atlas.size),
+        flow: true,
+        mrf: true,
+        softBackproject: true,
+        dropViews,
+        dropViewParts: dropViewParts.map((d) => ({ view: d.view, part: d.part })),
+        ceilingMinCos,
+      });
+      r.consolidated = { size: consRes.size, flow: true, lambda: 0.02, before: consRes.before, after: consRes.after };
+    }
+    if (r.ground) this.layGround();
+    if (r.finished) this.finish();
+    this.viewer?.setMode('textured');
+
+    return {
+      viewsEvaluated: projected.length,
+      dropViews,
+      dropViewParts,
+      partConsistency: consensus.partConsistency,
+      maskedPixelsTotal,
+      ...(consRes ? { seamBefore: consRes.before.ratio, seamAfter: consRes.after.ratio } : {}),
+      seconds: +((performance.now() - t0) / 1000).toFixed(2),
+    };
+  }
+
+  /**
    * The finishing fill (core/finish.ts): give what no view painted its own part's colours, so nothing a player sees
    * is left as bare clay. Filled texels remain targets for any later view. No model call.
    */
@@ -1740,7 +1979,11 @@ export class Session {
   }
 
   private async saveView(id: string, v: ViewRecord) {
-    if (!v.state.length) return;   // already on disk: saved as it was painted, or loaded for a top-up
+    if (!v.state.length) return;
+    return stageAsync('save.view', () => this.saveViewNow(id, v));
+  }
+
+  private async saveViewNow(id: string, v: ViewRecord) {   // already on disk: saved as it was painted, or loaded for a top-up
     const S = this.engine!.size;
     await this.put(id, `view_${v.index}_clay.jpg`, await toBlob(v.clay, S, S, 'image/jpeg', 0.92));
     await this.put(id, `view_${v.index}_state.jpg`, await toBlob(v.state, S, S, 'image/jpeg', 0.92));

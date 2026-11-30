@@ -1,6 +1,7 @@
 /* Modified from Patch Trompe by the Potemkin contributors; see NOTICE and PROVENANCE.md. */
 // Headless Chromium with a real GPU where possible, plus a Vite dev server for the app.
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
@@ -15,6 +16,27 @@ export async function falKey() {
     if (key) process.env.FAL_KEY = key;
   }
   return process.env.FAL_KEY;
+}
+
+/** OPENROUTER_API_KEY from the environment, .env / .env.local, or OPENROUTER_API_KEY_FILE. */
+export async function openRouterKey() {
+  if (!process.env.OPENROUTER_API_KEY) {
+    const { loadEnv } = await import('vite');
+    const orEnv = loadEnv('development', ROOT, 'OPENROUTER_');
+    if (orEnv.OPENROUTER_API_KEY) {
+      process.env.OPENROUTER_API_KEY = orEnv.OPENROUTER_API_KEY;
+    } else {
+      const keyFile = process.env.OPENROUTER_API_KEY_FILE ?? orEnv.OPENROUTER_API_KEY_FILE;
+      if (keyFile) {
+        const expanded = keyFile.startsWith('~/') ? path.join(os.homedir(), keyFile.slice(2)) : keyFile;
+        if (fs.existsSync(expanded)) {
+          const raw = fs.readFileSync(expanded, 'utf8').trim();
+          if (raw) process.env.OPENROUTER_API_KEY = raw;
+        }
+      }
+    }
+  }
+  return process.env.OPENROUTER_API_KEY;
 }
 
 export async function launchBrowser() {

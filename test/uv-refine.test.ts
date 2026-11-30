@@ -123,4 +123,38 @@ describe('bakedShadingScore and uvDelightAndSharpen', () => {
     expect(after.directionalSpread).toBeLessThan(before.directionalSpread * 0.3);
     expect(refined.highImportanceShare).toBeCloseTo(0.5, 2);
   });
+
+  it('recovers crushed-black baked cavity AO inside deep bores while preserving exposed surface tones', () => {
+    const S = 32;
+    const pos = new Float32Array(S * S * 4);
+    const nrm = new Float32Array(S * S * 4);
+    const rgba = new Uint8ClampedArray(S * S * 4);
+    const imp = new Float32Array(S * S).fill(0.8);
+    const open = new Float32Array(S * S);
+
+    for (let y = 0; y < S; y++) {
+      for (let x = 0; x < S; x++) {
+        const i = y * S + x;
+        pos[4 * i] = x * 0.02; pos[4 * i + 1] = y * 0.02; pos[4 * i + 3] = 1;
+        nrm[4 * i + 2] = 1; nrm[4 * i + 3] = 1;
+        const inBore = x < S / 2;
+        open[i] = inBore ? 0.08 : 0.88;
+        // Left half: crushed-black bore shadow (RGB 6,7,8); right half: exposed painted iron (RGB 44,68,72)
+        rgba[4 * i] = inBore ? 6 : 44;
+        rgba[4 * i + 1] = inBore ? 7 : 68;
+        rgba[4 * i + 2] = inBore ? 8 : 72;
+        rgba[4 * i + 3] = 255;
+      }
+    }
+
+    const graph = buildUvSeamGraph(pos, nrm, S);
+    const refined = uvDelightAndSharpen(rgba, pos, nrm, imp, S, graph, {
+      delight: 0.85, sharpen: 0, openness: open,
+    });
+    const boreMid = 4 * (16 * S + 4);
+    const expMid = 4 * (16 * S + 24);
+    // Crushed bore luminance lifts cleanly above pure-black void while exposed paint stays faithful.
+    expect(refined.rgba[boreMid + 1]).toBeGreaterThan(18);
+    expect(Math.abs(refined.rgba[expMid + 1] - 68)).toBeLessThan(20);
+  });
 });

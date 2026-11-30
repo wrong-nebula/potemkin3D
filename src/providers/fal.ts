@@ -22,6 +22,8 @@ export interface EditResult {
   image: ImageBitmap;
   seconds: number;
   requestId: string;
+  /** Actual billed USD reported by the provider (e.g. OpenRouter `usage.cost`), when available. */
+  cost?: number;
   /** What the model says it ran (Fibo: the expanded VGL), for debugging prompts. */
   expanded?: unknown;
 }

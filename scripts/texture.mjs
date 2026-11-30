@@ -11,8 +11,9 @@
 //     [--paths]      walkable nav-graph + simulated bot gaze importance map weighting layout, camera planning and repairs
 //     [--adaptive]   iterative importance-driven camera planning (geodesic + surface weights + Fisher detail + adaptive lenses)
 //     [--mode auto|level|object] [--focus barrel,face]  discrete prop/character/vehicle mode (enclosing sphere + close-ups)
-//     [--provider fal|local|auto] [--provider-fallback none|fal|local] [--local-backend auto|comfyui|diffusers|hunyuan3d|procedural]
-//                    [--local-url http://127.0.0.1:8188] [--local-model ...]   route image edits locally ($0 paint, no FAL_KEY needed)
+//     [--provider fal|openrouter|local|auto] [--provider-fallback none|fal|openrouter|local]
+//                    [--openrouter-model bytedance-seed/seedream-5-5] [--openrouter-vision-model google/gemini-2.5-flash]
+//                    [--local-backend auto|comfyui|diffusers|hunyuan3d|procedural] [--local-url http://127.0.0.1:8188] [--local-model ...]
 //     [--consolidate] confidence-weighted tangent-flow + Screened-Poisson atlas stitch to remove --parallel view seams (free)
 //     [--uv-refine]  Paint3D-style position/normal-conditioned UV inpainting + intrinsic delighting & importance-gated sharpening
 //     [--layout seen] lay the texture out again so the faces players can see get the texels (the exported GLB carries the new UVs)
@@ -35,7 +36,7 @@
 // Every view is written to runs/<id>/ as it's painted. A run whose page dies resumes itself (up to three times);
 // one stopped by hand can be picked up with --resume <id>.
 import { parseArgs } from 'node:util';
-import { falKey, launchBrowser, openApp, startServer } from './browser.mjs';
+import { falKey, launchBrowser, openApp, openRouterKey, startServer } from './browser.mjs';
 import { markdownToAnsi, writeRunReportFiles } from '../automation/words.mjs';
 
 const { values: a } = parseArgs({
@@ -78,7 +79,15 @@ const { values: a } = parseArgs({
     full: { type: 'boolean', default: false },     // the passes that have earned their place: --cleanup 10 --parts 5 --finish, each unless given   // give what no view painted its part's colours, so no clay is left (no model call)     // max views aimed at what players see that is unpainted or poorly captured
     objective: { type: 'string', default: 'coverage' },    // 'coverage', 'sharpness', or 'fisher'
     adaptive: { type: 'boolean', default: false },         // iterative importance-driven refinement (geodesic + surface weights + Fisher metric + adaptive lenses)
+    autoregressive: { type: 'boolean', default: false },   // AVM-style prefill -> 3D reprojected autoregressive ordering & wave rings with single-image pixel lock
+    'single-image-lock': { type: 'boolean', default: false }, // enforce image_urls.length === 1 on follow-up views carrying 3D reprojected paint
+    'covis-cleanup': { type: 'string', default: '0' },     // AVM pose-ranked co-visibility cleanup views targeting largest remaining unpainted/grazing surfaces (e.g. 2)
+    'decision-gate': { type: 'boolean', default: false },  // enable 4-layer per-view Decision Gate (silhouette recall, cross-part bleed, edge/ceiling guards)
+    'pre-align': { type: 'boolean', default: false },      // enable per-view local edge-guided pre-alignment before atlas projection (auto-on in --mode object)
+    heal: { type: 'boolean', default: false },             // run Layer 3 per-(view, part) consensus misprojection healer after painting (no model call)
     mode: { type: 'string', default: 'auto' },             // 'auto' (default), 'level', or 'object' (Fibonacci sphere + feature close-ups for props/characters/vehicles)
+    'hero-sheet': { type: 'boolean', default: false },     // in object mode: synchronized 2x2 four-corner turnaround Wave 0 (1 model call for all 4 sides)
+    guide: { type: 'string', default: 'clay' },            // 'clay' (default plain grey) or 'semantic-ao' (glTF part colours/base map + 3D openness/AO & convex curvature)
     focus: { type: 'string' },                             // in object mode: comma-separated part names to give close-up cameras (e.g. 'barrel,face,wheel')
     'look-at': { type: 'string', default: '0' },           // extra candidate cameras aimed at each patch of surface, per patch
     parallel: { type: 'string', default: '1' },
@@ -95,6 +104,7 @@ const { values: a } = parseArgs({
     resume: { type: 'string' },
     pbr: { type: 'boolean', default: false },
     'pbr-mode': { type: 'string', default: 'auto' }, // 'auto', 'intrinsic' ($0 local albedo+geometry PBR), or 'patina'
+    'pbr-toksvig': { type: 'string', default: '1' }, // baked Toksvig normal-variance-to-roughness AA strength (0 = off, 1 = default)
     ao: { type: 'boolean', default: false },
     'ao-size': { type: 'string', default: '1024' },
     'no-check': { type: 'boolean', default: false },
@@ -104,8 +114,10 @@ const { values: a } = parseArgs({
     'check-retries': { type: 'string', default: '1' },
     'check-threshold': { type: 'string', default: '0.5' },
     'pbr-size': { type: 'string', default: '4096' },
-    provider: { type: 'string' },                 // 'fal' (default), 'local' ($0 paint, no FAL_KEY needed), or 'auto'
-    'provider-fallback': { type: 'string' },      // 'none' (default), 'fal', or 'local'
+    provider: { type: 'string' },                 // 'fal' (default), 'openrouter' (native OpenRouter API), 'local' ($0 paint), or 'auto'
+    'provider-fallback': { type: 'string' },      // 'none' (default), 'fal', 'openrouter', or 'local'
+    'openrouter-model': { type: 'string' },       // explicit OpenRouter image slug override (e.g. 'bytedance-seed/seedream-5-5')
+    'openrouter-vision-model': { type: 'string' }, // explicit OpenRouter vision slug for part naming (default 'google/gemini-2.5-flash')
     'local-backend': { type: 'string' },          // 'auto' (default), 'comfyui', 'diffusers', 'hunyuan3d', or 'procedural'
     'local-url': { type: 'string' },              // e.g. 'http://127.0.0.1:8188'
     'local-model': { type: 'string' },            // local checkpoint / model name override
@@ -120,15 +132,25 @@ if (!given('provider') && a.resume) {
   const saved = JSON.parse(fs.readFileSync(`runs/${a.resume}/run.json`, 'utf8')).options;
   if (saved?.provider) a.provider = saved.provider;
   if (!given('provider-fallback') && saved?.providerFallback) a['provider-fallback'] = saved.providerFallback;
+  if (!given('openrouter-model') && saved?.openrouterModel) a['openrouter-model'] = saved.openrouterModel;
+  if (!given('openrouter-vision-model') && saved?.openrouterVisionModel) a['openrouter-vision-model'] = saved.openrouterVisionModel;
   if (!given('local-backend') && saved?.localBackend) a['local-backend'] = saved.localBackend;
   if (!given('local-url') && saved?.localUrl) a['local-url'] = saved.localUrl;
   if (!given('local-model') && saved?.localModel) a['local-model'] = saved.localModel;
 }
 const isLocalModelFlag = (m) => typeof m === 'string' && (m.startsWith('local-') || m.startsWith('hunyuan3d'));
 a.provider ??= isLocalModelFlag(a.first) && isLocalModelFlag(a.fill) ? 'local' : 'fal';
-const strictLocal = a.provider === 'local' && a['provider-fallback'] !== 'fal' && (!a.pbr || a['pbr-mode'] !== 'patina');
-if (!a['plan-only'] && !strictLocal && !(await falKey())) {
-  console.error('FAL_KEY is not set (export FAL_KEY=your-fal-key, put FAL_KEY=... in .env.local, or use --provider local)');
+const needsOpenRouter = a.provider === 'openrouter' || a['provider-fallback'] === 'openrouter';
+const needsFal = a.provider === 'fal'
+  || a['provider-fallback'] === 'fal'
+  || (a.provider === 'auto' && a['provider-fallback'] !== 'openrouter')
+  || (a.pbr && a['pbr-mode'] === 'patina');
+if (!a['plan-only'] && needsOpenRouter && !(await openRouterKey())) {
+  console.error('OPENROUTER_API_KEY is not set (export OPENROUTER_API_KEY=sk-or-..., put OPENROUTER_API_KEY=... in .env.local, or set OPENROUTER_API_KEY_FILE)');
+  process.exit(1);
+}
+if (!a['plan-only'] && needsFal && !(await falKey())) {
+  console.error('FAL_KEY is not set (export FAL_KEY=your-fal-key, put FAL_KEY=... in .env.local, or use --provider openrouter / --provider local)');
   process.exit(1);
 }
 let look = {};
@@ -221,8 +243,8 @@ try {
       else log(JSON.stringify(e));
     },
   });
-  const info = await page.evaluate(([lvl, lighting, atlas, viewSize, layout, area, pages, unwrap, cavity, weights, mode, paths]) => window.trompe.load(`/${lvl}`, { lighting, atlasSize: +atlas, viewSize: +viewSize, layout, area, pages, unwrap, cavity: +cavity, weights, mode, paths }),
-    [a.level, a.lighting, a.atlas, a['view-size'], a.layout, area, +(a.pages ?? 1), a.unwrap, a.cavity ?? '0', !!a.weights, a.mode, !!a.paths]);
+  const info = await page.evaluate(([lvl, lighting, atlas, viewSize, layout, area, pages, unwrap, cavity, weights, mode, paths, guide]) => window.trompe.load(`/${lvl}`, { lighting, atlasSize: +atlas, viewSize: +viewSize, layout, area, pages, unwrap, cavity: +cavity, weights, mode, paths, guide }),
+    [a.level, a.lighting, a.atlas, a['view-size'], a.layout, area, +(a.pages ?? 1), a.unwrap, a.cavity ?? '0', !!a.weights, a.mode, !!a.paths, a.guide]);
   log(`level: ${JSON.stringify(info)}`);
   if (a['min-cos'] || a['edge-guard'] || a['frame-margin']) {
     log(`projection: ${JSON.stringify(await page.evaluate((o) => window.trompe.projection(o),
@@ -231,6 +253,8 @@ try {
   const providerOpts = {
     provider: a.provider,
     ...(a['provider-fallback'] ? { providerFallback: a['provider-fallback'] } : {}),
+    ...(a['openrouter-model'] ? { openrouterModel: a['openrouter-model'] } : {}),
+    ...(a['openrouter-vision-model'] ? { openrouterVisionModel: a['openrouter-vision-model'] } : {}),
     ...(a['local-backend'] ? { localBackend: a['local-backend'] } : {}),
     ...(a['local-url'] ? { localUrl: a['local-url'] } : {}),
     ...(a['local-model'] ? { localModel: a['local-model'] } : {}),
@@ -238,8 +262,8 @@ try {
   };
   await page.evaluate((p) => window.trompe.provider(p), providerOpts);
   const focusParts = a.focus ? a.focus.split(',').map((s) => s.trim()).filter(Boolean) : undefined;
-  const planOpts = { maxViews: +a.views, spacing: +a.spacing, aerial: +a.aerial, roofs: +a.roofs, floors: +a.floors, holes: +a.holes, cleanup: +a.cleanup, maxParallel: +a.parallel, objective: a.objective, lookAt: +a['look-at'], ...(a.adaptive ? { adaptive: true } : {}), ...(a.mode !== 'auto' ? { mode: a.mode } : {}), ...(focusParts?.length ? { focusParts } : {}) };
-  const opts = { firstModel: a.first, fillModel: a.fill, diffuse: a.diffuse, gapNotes: a['gap-notes'], ...(a['hole-model'] ? { holeModel: a['hole-model'] } : {}), ...(a.references !== undefined ? { references: +a.references } : {}), ...(a.wording ? { wording: a.wording } : {}), ...(a.notes ? { notes: JSON.parse((await import('node:fs')).readFileSync(a.notes, 'utf8')) } : {}), plan: planOpts, nameParts: !a['no-names'], check: !a['no-check'], checkPlanes: !a['no-planes'], checkCells: a['check-cells'], ...(look.setting ? { setting: look.setting } : {}), ...(look.styleImages ? { styleImages: look.styleImages } : {}), ...(look.styleMax ? { styleMax: look.styleMax } : {}), styleReference: a['style-reference'], checkRetries: +a['check-retries'], checkThreshold: +a['check-threshold'], ...(a.style ? { style: a.style } : {}),
+  const planOpts = { maxViews: +a.views, spacing: +a.spacing, aerial: +a.aerial, roofs: +a.roofs, floors: +a.floors, holes: +a.holes, cleanup: +a.cleanup, maxParallel: +a.parallel, objective: a.objective, lookAt: +a['look-at'], ...(a.adaptive ? { adaptive: true } : {}), ...(a.autoregressive ? { autoregressive: true } : {}), ...(a['hero-sheet'] ? { heroSheet: true } : {}), ...(+a['covis-cleanup'] > 0 ? { covisCleanup: +a['covis-cleanup'] } : {}), ...(a.mode !== 'auto' ? { mode: a.mode } : {}), ...(focusParts?.length ? { focusParts } : {}) };
+  const opts = { firstModel: a.first, fillModel: a.fill, diffuse: a.diffuse, gapNotes: a['gap-notes'], ...(a['hole-model'] ? { holeModel: a['hole-model'] } : {}), ...(a.references !== undefined ? { references: +a.references } : {}), ...(a.wording ? { wording: a.wording } : {}), ...(a.notes ? { notes: JSON.parse((await import('node:fs')).readFileSync(a.notes, 'utf8')) } : {}), plan: planOpts, ...(a['single-image-lock'] || a.autoregressive ? { singleImageLock: true } : {}), ...(a['decision-gate'] || a.autoregressive ? { decisionGate: true } : {}), ...(a['pre-align'] ? { preAlign: true } : {}), ...(+a['covis-cleanup'] > 0 ? { covisCleanup: +a['covis-cleanup'] } : {}), nameParts: !a['no-names'], check: !a['no-check'], checkPlanes: !a['no-planes'], checkCells: a['check-cells'], ...(look.setting ? { setting: look.setting } : {}), ...(look.styleImages ? { styleImages: look.styleImages } : {}), ...(look.styleMax ? { styleMax: look.styleMax } : {}), styleReference: a['style-reference'], checkRetries: +a['check-retries'], checkThreshold: +a['check-threshold'], ...(a.style ? { style: a.style } : {}),
   ...(a['roof-style'] ? { roofStyle: a['roof-style'] } : {}), ...(a['floor-style'] ? { floorStyle: a['floor-style'] } : {}), ...providerOpts };
   if (a.resume) {
     log(`resuming ${JSON.stringify(await page.evaluate((r) => window.trompe.loadRun(r), a.resume))}`);
@@ -274,9 +298,10 @@ try {
     log(`run: ${JSON.stringify(res)}`);
     if (a.texfusion) log(`texfusion: ${JSON.stringify(await page.evaluate(() => window.trompe.texfusion()))}`);
     if (a['gaussian-field']) log(`gaussian-field: ${JSON.stringify(await page.evaluate(() => window.trompe.gaussianField({ applyDiffuse: true })))}`);
+    if (a.heal) log(`heal: ${JSON.stringify(await page.evaluate(() => window.trompe.heal()))}`);
     if (a.consolidate) log(`consolidate: ${JSON.stringify(await page.evaluate(() => window.trompe.consolidate()))}`);
     if (a.ao) log(`ambient occlusion: ${JSON.stringify(await page.evaluate((size) => window.trompe.ao({ size }), +a['ao-size']))}`);
-    if (a.pbr) log(`maps: ${JSON.stringify(await page.evaluate(([size, mode]) => window.trompe.pbr({ size, mode }), [+a['pbr-size'], a['pbr-mode']]))}`);
+    if (a.pbr) log(`maps: ${JSON.stringify(await page.evaluate(([size, mode, toksvig]) => window.trompe.pbr({ size, mode, toksvig }), [+a['pbr-size'], a['pbr-mode'], +a['pbr-toksvig']]))}`);
     if (+a.ground > 0) log(`ground: ${JSON.stringify(await page.evaluate(([o, runId]) => window.trompe.ground(o, undefined, runId), [{ tiles: +a.ground, ...(a['ground-span'] ? { span: +a['ground-span'] } : {}) }, id]))}`);
     if (+a.props > 0) log(`prop pass: ${JSON.stringify(await page.evaluate(([max, runId]) => window.trompe.props({ max }, undefined, runId), [+a.props, id]))}`);
     if (+a.parts > 0) log(`part pass: ${JSON.stringify(await page.evaluate(([max, runId]) => window.trompe.parts({ max }, undefined, runId), [+a.parts, id]))}`);

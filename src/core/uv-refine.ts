@@ -503,13 +503,14 @@ export function uvDelightAndSharpen(
   importance: ArrayLike<number>,
   size: number,
   graph = buildUvSeamGraph(pos, nrm, size),
-  opts: { delight?: number; sharpen?: number; importanceGate?: number; sunDir?: [number, number, number] } = {},
+  opts: { delight?: number; sharpen?: number; importanceGate?: number; sunDir?: [number, number, number]; openness?: ArrayLike<number> } = {},
 ): { rgba: Uint8ClampedArray; deltaRgba: Uint8ClampedArray; highImportanceShare: number } {
   const N = size * size;
   const delight = opts.delight ?? 0.85;
   const sharpen = opts.sharpen ?? 0.45;
   const gate = opts.importanceGate ?? 0.35;
   const sun = opts.sunDir ?? [0.45, 0.78, 0.43];
+  const openness = opts.openness;
   const sLen = Math.hypot(sun[0], sun[1], sun[2]) || 1;
   const sx = sun[0] / sLen, sy = sun[1] / sLen, sz = sun[2] / sLen;
   const { covered, part, offsets, neighbours, weights } = graph;
@@ -542,22 +543,25 @@ export function uvDelightAndSharpen(
     const swap = envY; envY = tmpY; tmpY = swap;
   }
 
-  // Regress per-part directional shading basis `[1, max(0, n·sun), n.y, n.x, n.z]` with ridge regularization so
-  // baked sunlight and sky gradients cancel out while intrinsic part albedo `β_0` stays intact.
-  const D = 5;
-  const partSys = new Map<number, { A: Float64Array; b: Float64Array; count: number; sumEnv: number }>();
+  // Regress per-part directional shading basis `[1, max(0, n·sun), n.y, n.x, n.z (, open - 0.5)]` with ridge regularization so
+  // baked sunlight, sky gradients, and double-darkened cavity AO cancel out while intrinsic part albedo `β_0` stays intact.
+  const D = openness ? 6 : 5;
+  const partSys = new Map<number, { A: Float64Array; b: Float64Array; count: number; sumEnv: number; sumOpen: number; expSumY: number; expCount: number }>();
   for (let i = 0; i < N; i++) {
     if (!covered[i]) continue;
     const p = part[i];
     let sys = partSys.get(p);
     if (!sys) {
       const A = new Float64Array(D * D);
-      // Ridge penalty on directional terms (indices 1..4) prevents overfitting when a part has only one normal!
+      // Ridge penalty on directional & AO terms (indices 1..D-1) prevents overfitting when a part has uniform normal/openness!
       for (let k = 1; k < D; k++) A[k * D + k] = 4.0;
-      partSys.set(p, (sys = { A, b: new Float64Array(D), count: 0, sumEnv: 0 }));
+      partSys.set(p, (sys = { A, b: new Float64Array(D), count: 0, sumEnv: 0, sumOpen: 0, expSumY: 0, expCount: 0 }));
     }
     const ndotl = Math.max(0, nrm[4 * i] * sx + nrm[4 * i + 1] * sy + nrm[4 * i + 2] * sz);
-    const feat = [1, ndotl, nrm[4 * i + 1], nrm[4 * i], nrm[4 * i + 2]];
+    const op = openness ? openness[i] : 0.78;
+    const feat = openness
+      ? [1, ndotl, nrm[4 * i + 1], nrm[4 * i], nrm[4 * i + 2], op - 0.5]
+      : [1, ndotl, nrm[4 * i + 1], nrm[4 * i], nrm[4 * i + 2]];
     const y = envY[i];
     for (let r = 0; r < D; r++) {
       sys.b[r] += feat[r] * y;
@@ -565,12 +569,23 @@ export function uvDelightAndSharpen(
     }
     sys.count++;
     sys.sumEnv += y;
+    sys.sumOpen += op;
+    if (op >= 0.52) {
+      sys.expSumY += Math.exp(logY[i]);
+      sys.expCount++;
+    }
   }
 
-  const partCoeffs = new Map<number, { beta: Float64Array; meanEnv: number }>();
+  const partCoeffs = new Map<number, { beta: Float64Array; meanEnv: number; meanOpen: number; exposedMeanY: number }>();
   for (const [p, sys] of partSys) {
     if (sys.count < 8) continue;
-    partCoeffs.set(p, { beta: solveSmallLinear(sys.A, sys.b, D), meanEnv: sys.sumEnv / sys.count });
+    const meanEnv = sys.sumEnv / sys.count;
+    partCoeffs.set(p, {
+      beta: solveSmallLinear(sys.A, sys.b, D),
+      meanEnv,
+      meanOpen: sys.sumOpen / sys.count,
+      exposedMeanY: sys.expCount >= 8 ? sys.expSumY / sys.expCount : Math.exp(meanEnv),
+    });
   }
 
   // Delight in log-luminance space while preserving fine grain `logY - envY` and linear chromaticity.
@@ -581,12 +596,25 @@ export function uvDelightAndSharpen(
       const fit = partCoeffs.get(part[i]);
       if (!fit) continue;
       const ndotl = Math.max(0, nrm[4 * i] * sx + nrm[4 * i + 1] * sy + nrm[4 * i + 2] * sz);
-      const predEnv = fit.beta[0] + fit.beta[1] * ndotl + fit.beta[2] * nrm[4 * i + 1] + fit.beta[3] * nrm[4 * i] + fit.beta[4] * nrm[4 * i + 2];
-      // Directional shading bias relative to the part's neutral mean + gentle Retinex low-frequency flattening.
+      const op = openness ? openness[i] : 0.78;
+      // Only remove positive baked-AO cavity darkening (`betaAo >= 0`), never artificially darken open faces.
+      const betaAo = openness ? Math.max(0, Math.min(1.8, fit.beta[5])) : 0;
+      const predEnv = fit.beta[0] + fit.beta[1] * ndotl + fit.beta[2] * nrm[4 * i + 1] + fit.beta[3] * nrm[4 * i] + fit.beta[4] * nrm[4 * i + 2] + betaAo * (op - 0.5);
+      // Directional + baked-AO bias relative to the part's neutral mean + gentle Retinex low-frequency flattening.
       const dirBias = predEnv - fit.meanEnv;
       const retinexBias = (envY[i] - predEnv) * 0.28;
-      const correction = Math.max(-0.65, Math.min(0.65, delight * (dirBias + retinexBias)));
-      delitLogY[i] = logY[i] - correction;
+      const minCorr = openness && op < 0.55 ? -1.10 : -0.65;
+      const correction = Math.max(minCorr, Math.min(0.65, delight * (dirBias + retinexBias)));
+      let lifted = logY[i] - correction;
+      // Recover Vantablack crushed-shadow voids inside deep bores/crevices (`open < 0.55`) without washing out open grime.
+      if (openness && op < 0.55 && fit.exposedMeanY > 0.006) {
+        const cavWeight = (0.55 - op) / 0.55;
+        const floorLogY = Math.log(Math.max(0.004, Math.min(0.032, fit.exposedMeanY * 0.24)));
+        if (lifted < floorLogY) {
+          lifted += Math.min(1.05, (floorLogY - lifted) * (0.45 + 0.50 * cavWeight) * delight);
+        }
+      }
+      delitLogY[i] = lifted;
     }
   }
 
@@ -697,6 +725,7 @@ export async function refineUvAtlas(engine: Engine, opts: UvRefineOptions = {}, 
     triImp[t] = sw.importance[t] * pw;
   }
   const importance = cellWeights(level.geometry.getAttribute('uv').array, triImp, size);
+  const openness = cellWeights(level.geometry.getAttribute('uv').array, sw.openness, size);
 
   const toSun = sunDirection(engine.clay.lighting).negate();
   const sunDir: [number, number, number] = [toSun.x, toSun.y, toSun.z];
@@ -782,7 +811,7 @@ export async function refineUvAtlas(engine: Engine, opts: UvRefineOptions = {}, 
           working[4 * srcIdx + 2] = genTile[dst + 2];
         }
       }
-      if (r.providerUsed !== 'local') cost += priceOf(model, T);
+      if (r.providerUsed !== 'local') cost += r.cost ?? priceOf(model, T);
       refinedTiles++;
     }
   } else {
@@ -802,9 +831,9 @@ export async function refineUvAtlas(engine: Engine, opts: UvRefineOptions = {}, 
     }
   }
 
-  // Stage 2: Intrinsic delighting + importance-gated normal-preserving HD detail sharpening.
+  // Stage 2: Intrinsic delighting (directional + baked-AO cavity recovery) + importance-gated normal-preserving HD detail sharpening.
   const delit = uvDelightAndSharpen(working, pos, nrm, importance, size, graph, {
-    delight: opts.delight, sharpen: opts.sharpen, importanceGate: gate, sunDir,
+    delight: opts.delight, sharpen: opts.sharpen, importanceGate: gate, sunDir, openness,
   });
   const bakedShadingAfter = bakedShadingScore(delit.rgba, graph.covered, pos, nrm, size, sunDir);
 

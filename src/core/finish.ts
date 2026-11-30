@@ -195,34 +195,43 @@ export function conditionStateWithWear(
   ];
 
   let unknownCount = 0, cavityPx = 0, ridgePx = 0, modifiedPixels = 0;
+  // the eight taps as column and row steps (same order as `offsets`)
+  const tx = new Int32Array(offsets.length), ty = new Int32Array(offsets.length);
+  for (let k = 0; k < offsets.length; k++) { tx[k] = offsets[k][0]; ty[k] = offsets[k][1]; }
+  const taps8 = offsets.length;
 
   for (let y = 0; y < size; y++) {
     for (let x = 0; x < size; x++) {
       const i = y * size + x;
       if (!unknown[i]) continue;
-      if (nrm[4 * i + 3] < 0.5) continue;
+      const i4 = 4 * i;
+      if (nrm[i4 + 3] < 0.5) continue;
       unknownCount++;
 
-      const px = pos[4 * i], py = pos[4 * i + 1], pz = pos[4 * i + 2], dist = pos[4 * i + 3];
-      const nx = nrm[4 * i], ny = nrm[4 * i + 1], nz = nrm[4 * i + 2];
+      const px = pos[i4], py = pos[i4 + 1], pz = pos[i4 + 2], dist = pos[i4 + 3];
+      const nx = nrm[i4], ny = nrm[i4 + 1], nz = nrm[i4 + 2];
       const maxGap = Math.max(0.28, 0.16 * dist);
+      const maxLen = maxGap * 1.5;
 
       let conc = 0, conv = 0, taps = 0;
-      for (let k = 0; k < offsets.length; k++) {
-        const qx = x + offsets[k][0], qy = y + offsets[k][1];
+      for (let k = 0; k < taps8; k++) {
+        const qx = x + tx[k], qy = y + ty[k];
         if (qx < 0 || qy < 0 || qx >= size || qy >= size) continue;
-        const j = qy * size + qx;
-        if (nrm[4 * j + 3] < 0.5) continue;
-        if (Math.abs(pos[4 * j + 3] - dist) > maxGap) continue;
-        const dx = pos[4 * j] - px, dy = pos[4 * j + 1] - py, dz = pos[4 * j + 2] - pz;
-        const len = Math.hypot(dx, dy, dz);
-        if (len < 1e-5 || len > maxGap * 1.5) continue;
+        const j4 = 4 * (qy * size + qx);
+        if (nrm[j4 + 3] < 0.5) continue;
+        const gap = pos[j4 + 3] - dist;
+        if ((gap < 0 ? -gap : gap) > maxGap) continue;
+        const dx = pos[j4] - px, dy = pos[j4 + 1] - py, dz = pos[j4 + 2] - pz;
+        const len = Math.sqrt(dx * dx + dy * dy + dz * dz);
+        if (len < 1e-5 || len > maxLen) continue;
         taps++;
-        const dotN = Math.min(1, Math.max(-1, nx * nrm[4 * j] + ny * nrm[4 * j + 1] + nz * nrm[4 * j + 2]));
+        let dotN = nx * nrm[j4] + ny * nrm[j4 + 1] + nz * nrm[j4 + 2];
+        if (dotN > 1) dotN = 1; else if (dotN < -1) dotN = -1;
         const turn = 1 - dotN;
         if (turn < 0.015) continue;
         const proj = (dx * nx + dy * ny + dz * nz) / len;
-        const w = 0.35 + 0.65 * Math.min(1, turn * 2.2);
+        const t2 = turn * 2.2;
+        const w = 0.35 + 0.65 * (t2 < 1 ? t2 : 1);
         if (proj > 0.035) conc += proj * w;
         else if (proj < -0.035) conv += -proj * w;
       }
@@ -233,7 +242,7 @@ export function conditionStateWithWear(
       if (ridge >= 0.12) ridgePx++;
       if (cavity < 0.04 && ridge < 0.04) continue;
 
-      const p = 4 * i;
+      const p = i4;
       let r = out[p], g = out[p + 1], b = out[p + 2];
       if (cavity >= 0.04) {
         const c = cavStr * cavity;

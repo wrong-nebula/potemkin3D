@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { PAINTED } from './atlas';
 import { sunDirection } from './clay';
 import { backProjectView, seamMetric, surfaceLinks, type ProjectedAtlasView, type SeamScore } from './consolidate';
+import { detectViewPartOutliers, type ViewPartOutlier } from './decision-gate';
 import { defectMap, fullDetail } from './defects';
 import type { Engine } from './engine';
 import { fitSurfaceGaussianField } from './gaussian-field';
@@ -48,6 +49,8 @@ export interface MultiViewScore {
   overlapShare: number;
   /** Indices of recorded views flagged as appearance outliers (`> 1.75×` median SH-disentangled residual) by `fitSurfaceGaussianField`. */
   outlierViews?: number[];
+  /** Surgical per-`(view, part)` consensus outliers (`core/decision-gate.ts`) catching localized cross-part misprojections. */
+  partOutliers?: ViewPartOutlier[];
 }
 
 export interface ScreenshotArtifactScore {
@@ -70,7 +73,7 @@ export interface DefectRegion {
 }
 
 export interface RepairAction {
-  op: 'consolidate' | 'topUp' | 'repair' | 'parts' | 'uvRefine';
+  op: 'consolidate' | 'topUp' | 'covisCleanup' | 'repair' | 'parts' | 'uvRefine';
   reason: string;
   /** Estimated extra paid model calls (`0` for free post-processes like `consolidate` and intrinsic `uvRefine`). */
   estimatedCalls: number;
@@ -247,11 +250,19 @@ export function evaluateMultiViewAndSeams(
   }
 
   let outlierViews: number[] = [];
-  if (projectedViews.length >= 3) {
-    const gf = fitSurfaceGaussianField(projectedViews, projectedSpecs, pos, nrm, s, {
-      stride: Math.max(2, Math.round(s / 64)),
-    });
-    outlierViews = gf.consistency.outlierViews.map((j) => projectedRecordIndices[j]);
+  let partOutliers: ViewPartOutlier[] = [];
+  if (projectedViews.length >= 2) {
+    const cons = detectViewPartOutliers(projectedViews, pos, nrm, engine.level.labels);
+    partOutliers = cons.dropViewParts.map((dp) => ({ ...dp, view: projectedRecordIndices[dp.view] }));
+    if (projectedViews.length >= 3) {
+      const gf = fitSurfaceGaussianField(projectedViews, projectedSpecs, pos, nrm, s, {
+        stride: Math.max(2, Math.round(s / 64)),
+      });
+      outlierViews = [...new Set([
+        ...gf.consistency.outlierViews.map((j) => projectedRecordIndices[j]),
+        ...cons.dropViews.map((j) => projectedRecordIndices[j]),
+      ])].sort((a, b) => a - b);
+    }
   }
 
   let overlap = 0, varAcc = 0, wAcc = 0;
@@ -272,6 +283,7 @@ export function evaluateMultiViewAndSeams(
     rmse: +rmse.toFixed(4),
     overlapShare: +(overlap / coveredIdx.length).toFixed(4),
     ...(outlierViews.length ? { outlierViews } : {}),
+    ...(partOutliers.length ? { partOutliers } : {}),
   };
 
   const current = engine.atlas.readBytes([0.5, 0.5, 0.5], s, true).data;
@@ -443,27 +455,47 @@ export function critiqueRun(
 
   if (((seam.boundaryEdges > 20 && seam.ratio > th.maxSeamRatio) ||
        (multiView.overlapShare > 0.05 && multiView.consistency < th.minMultiViewConsistency) ||
-       (multiView.outlierViews?.length ?? 0) > 0) && !record.consolidated) {
+       (multiView.outlierViews?.length ?? 0) > 0 ||
+       (multiView.partOutliers?.length ?? 0) > 0) && !record.consolidated) {
     const outlierNote = multiView.outlierViews?.length ? `; outlier views [${multiView.outlierViews.join(', ')}] attenuated` : '';
+    const partNote = multiView.partOutliers?.length
+      ? `; ${multiView.partOutliers.length} per-part misprojection(s) masked (${[...new Set(multiView.partOutliers.map((p) => p.partName))].slice(0, 3).join(', ')})`
+      : '';
     actions.push({
       op: 'consolidate',
       reason: (seam.ratio > th.maxSeamRatio
         ? `cross-view seam ratio ${seam.ratio.toFixed(2)} exceeds ${th.maxSeamRatio.toFixed(2)} across ${seam.boundaryEdges} boundary edges`
-        : multiView.outlierViews?.length
-          ? `3DGS consistency check flagged outlier views [${multiView.outlierViews.join(', ')}]`
-          : `multi-view consistency ${multiView.consistency.toFixed(3)} below ${th.minMultiViewConsistency.toFixed(2)}`) + outlierNote,
+        : multiView.partOutliers?.length
+          ? `consensus decision gate flagged ${multiView.partOutliers.length} view-part misprojection(s)`
+          : multiView.outlierViews?.length
+            ? `3DGS consistency check flagged outlier views [${multiView.outlierViews.join(', ')}]`
+            : `multi-view consistency ${multiView.consistency.toFixed(3)} below ${th.minMultiViewConsistency.toFixed(2)}`) + outlierNote + partNote,
       estimatedCalls: 0,
       params: {
         size: Math.min(1024, engine.atlas.size),
         flow: true,
         lambda: 0.02,
+        ceilingMinCos: 0.38,
         ...(multiView.outlierViews?.length ? { dropViews: multiView.outlierViews } : {}),
+        ...(multiView.partOutliers?.length ? { dropViewParts: multiView.partOutliers.map((p) => ({ view: p.view, part: p.part })) } : {}),
       },
     });
   }
 
   const clayArtifactFail = (screenshotArtifacts?.clayShare ?? 0) > 0.12;
-  if (seenPainted < th.minSeenPainted || clayArtifactFail || (highRankPxPerM > 0 && highRankPxPerM < th.minHighRankPxPerM && poorSeenShare > 0.06)) {
+  const smallLocalizedGap =
+    !clayArtifactFail &&
+    seenPainted >= th.minSeenPainted - 0.08 &&
+    (seenPainted < th.minSeenPainted || (highRankPxPerM > 0 && highRankPxPerM < th.minHighRankPxPerM && poorSeenShare > 0.06)) &&
+    !record.covisCleanup;
+  if (smallLocalizedGap) {
+    actions.push({
+      op: 'covisCleanup',
+      reason: `localized unpainted/grazing gap (seen ${(100 * seenPainted).toFixed(1)}%, grazing/poor ${(100 * poorSeenShare).toFixed(1)}%) — 1–2 pose-ranked co-visibility views`,
+      estimatedCalls: 2,
+      params: { maxViews: 2, singleImageLock: true },
+    });
+  } else if (seenPainted < th.minSeenPainted || clayArtifactFail || (highRankPxPerM > 0 && highRankPxPerM < th.minHighRankPxPerM && poorSeenShare > 0.06)) {
     const deficit = Math.max(0, th.minSeenPainted - seenPainted);
     const extraViews = Math.max(2, Math.min(12, Math.ceil(deficit * 16) + (highRankPxPerM < th.minHighRankPxPerM ? 2 : 0)));
     const holes = Math.min(2, Math.floor(extraViews / 3));
@@ -472,7 +504,7 @@ export function critiqueRun(
       op: 'topUp',
       reason: `player-visible painted share ${(100 * seenPainted).toFixed(1)}% < ${(100 * th.minSeenPainted).toFixed(0)}% target (high-rank ${highRankPxPerM} px/m)`,
       estimatedCalls: mainViews + holes,
-      params: { plan: { maxViews: mainViews, adaptive: true, holes, floors: 0, roofs: 0, aerial: 0 } },
+      params: { plan: { maxViews: mainViews, adaptive: true, autoregressive: true, holes, floors: 0, roofs: 0, aerial: 0 } },
     });
   } else if ((samIgnoredMean > th.maxIgnoredShare || highArtifactViews.length > 0) && defectRegions.length > 0) {
     const regions = defectRegions.slice(0, 2).map((r) => ({ min: r.min, max: r.max, text: r.part }));
@@ -512,10 +544,13 @@ export function critiqueRun(
   const mvPart = Math.max(0, Math.min(1, multiView.consistency / Math.max(0.1, th.minMultiViewConsistency)));
   const seamScore = 25 * (0.55 * seamPart + 0.45 * mvPart);
   const shotPenalty = screenshotArtifacts ? (screenshotArtifacts.clayShare * 1.2 + screenshotArtifacts.clippedShare * 0.8) : 0;
-  const fidScore = 20 * Math.max(0, 1 - samIgnoredMean * 2.5 - Math.max(0, bakedShading.correlation - 0.15) * 0.8 - shotPenalty);
+  const partOutlierPenalty = !record.consolidated && multiView.partOutliers?.length
+    ? Math.min(0.45, multiView.partOutliers.length * 0.07)
+    : 0;
+  const fidScore = 20 * Math.max(0, 1 - samIgnoredMean * 2.5 - Math.max(0, bakedShading.correlation - 0.15) * 0.8 - shotPenalty - partOutlierPenalty);
   const score = +Math.max(0, Math.min(100, covScore + sharpScore + seamScore + fidScore)).toFixed(1);
 
-  const paidOrCoverageFail = actions.some((a) => a.op === 'topUp' || a.op === 'repair') ||
+  const paidOrCoverageFail = actions.some((a) => a.op === 'topUp' || a.op === 'covisCleanup' || a.op === 'repair') ||
     seenPainted < th.minSeenPainted ||
     (seam.boundaryEdges > 20 && seam.ratio > th.maxSeamRatio) ||
     (multiView.overlapShare > 0.05 && multiView.consistency < th.minMultiViewConsistency && !record.consolidated) ||

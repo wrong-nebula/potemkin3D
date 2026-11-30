@@ -2,6 +2,88 @@
 import * as THREE from 'three';
 import { byteTarget, floatTarget, passMaterial, type Gpu } from './gpu';
 import type { Level } from './scene';
+import { faceCurvature, faceOpenness } from './surface-weights';
+
+/** How unpainted geometry is rendered into the guide views sent to image models. */
+export type GuideMode = 'clay' | 'semantic-ao';
+
+/** Muted fallback linear-RGB palette used only when a multi-part GLB gave every part the same default colour. */
+const FALLBACK_SEMANTIC_PALETTE: readonly [number, number, number][] = [
+  [0.18, 0.34, 0.33], // slate teal
+  [0.24, 0.25, 0.27], // charcoal iron
+  [0.52, 0.54, 0.57], // machined steel
+  [0.58, 0.42, 0.18], // antique bronze
+  [0.64, 0.34, 0.22], // oxidized copper
+  [0.36, 0.44, 0.34], // olive mineral
+  [0.72, 0.67, 0.56], // enamel / parchment
+  [0.44, 0.34, 0.30], // warm stone / clay
+];
+
+/**
+ * Compute per-vertex linear RGB colours for `semantic-ao` guide mode: combines each semantic part's base colour
+ * (or white when an embedded `baseColorMap` texture supplies colour) with 3D geometric openness (occlusion) and
+ * convex normal-cycle curvature so image models see exact material boundaries, recessed crevices and sharp ridges.
+ */
+export function buildSemanticAoVertexColors(
+  level: Pick<Level, 'geometry' | 'bvh' | 'bounds' | 'labels' | 'partBaseColors' | 'surfaceWeights'>,
+  opts: { useWhiteBase?: boolean; applyAo?: boolean } = {},
+): Float32Array {
+  const g = level.geometry;
+  const pos = g.getAttribute('position').array;
+  const labelAttr = g.getAttribute('label')?.array;
+  const vertCount = Math.floor(pos.length / 3);
+  const tris = Math.floor(vertCount / 3);
+  const out = new Float32Array(vertCount * 3);
+
+  const radius = Math.max(0.1, level.bounds.getSize(new THREE.Vector3()).length() * 0.5);
+  const applyAo = opts.applyAo !== false;
+  let openness: Float32Array | undefined;
+  let curvature: Float32Array | undefined;
+  if (applyAo) {
+    if (level.surfaceWeights && level.surfaceWeights.openness.length === tris) {
+      openness = level.surfaceWeights.openness;
+      curvature = level.surfaceWeights.curvature;
+    } else {
+      openness = faceOpenness(pos, level.bvh, { radius: Math.max(0.25, Math.min(2.5, 0.85 * radius)) }).value;
+      curvature = faceCurvature(pos, { scale: 1.5 / Math.max(0.25, Math.min(2, radius)) }).value;
+    }
+  }
+
+  // Detect whether multi-part GLB left every part at an identical default factor (e.g. all white); if so, assign distinct muted hues.
+  const rawCols = level.partBaseColors ?? [];
+  let distinctColors = false;
+  if (rawCols.length > 1) {
+    const c0 = rawCols[0];
+    distinctColors = rawCols.some((c) => Math.abs(c[0] - c0[0]) + Math.abs(c[1] - c0[1]) + Math.abs(c[2] - c0[2]) > 0.04);
+  }
+
+  for (let t = 0; t < tris; t++) {
+    const lab = labelAttr ? Math.max(0, Math.round(labelAttr[3 * t])) : 0;
+    let r = 1, gg = 1, b = 1;
+    if (!opts.useWhiteBase) {
+      const src = distinctColors && rawCols[lab]
+        ? rawCols[lab]
+        : rawCols.length === 1 && rawCols[0]
+          ? rawCols[0]
+          : FALLBACK_SEMANTIC_PALETTE[lab % FALLBACK_SEMANTIC_PALETTE.length];
+      r = src[0]; gg = src[1]; b = src[2];
+    }
+    const aoMul = openness ? 0.64 + 0.36 * openness[t] : 1.0;
+    const ridgeMul = curvature ? 0.14 * Math.min(1, curvature[t]) : 0.0;
+    // Keep guide shading hue-preserving so warm metallic zones (bronze/copper) stay vivid on thin curved rims.
+    const gain = aoMul + ridgeMul;
+    const cr = Math.min(1, Math.max(0, r * gain));
+    const cg = Math.min(1, Math.max(0, gg * gain));
+    const cb = Math.min(1, Math.max(0, b * gain));
+    for (let k = 0; k < 3; k++) {
+      const o = (3 * t + k) * 3;
+      out[o] = cr;
+      out[o + 1] = cg;
+      out[o + 2] = cb;
+    }
+  }
+  return out;
+}
 
 /** Lighting for the gray "clay" renders the image models see. Directions are in world space (Y up). */
 export interface Lighting {
@@ -39,6 +121,10 @@ export const INDOOR: Lighting = { name: 'indoor', sunAzimuth: 200, sunElevation:
 /** A sunny day seen from a room the sun does not reach into: the sun nearly overhead, the room lit by sky and bounce. */
 export const INDOOR_SOFT: Lighting = { name: 'indoor-soft', sunAzimuth: 200, sunElevation: 84, sunIntensity: 4.0, skyIntensity: 2.3, bounce: 0.3,
   exposure: 1.25, sky: [0.5, 0.6, 0.75], indirect: true };
+
+/** Neutral grey softbox studio lighting for discrete `--mode object` assets: zero blue sky tint and identical neutral grey backdrop across all angles. */
+export const STUDIO: Lighting = { name: 'studio', sunAzimuth: 45, sunElevation: 58, sunIntensity: 0.75, skyIntensity: 2.55, bounce: 0.30,
+  exposure: 0.98, sky: [0.38, 0.38, 0.38], overcast: true };
 
 export function sunDirection(l: Lighting): THREE.Vector3 {
   const az = THREE.MathUtils.degToRad(l.sunAzimuth);
@@ -135,8 +221,13 @@ export class ClayRenderer {
   private readonly aoMat: THREE.ShaderMaterial;
   private readonly blurMat: THREE.ShaderMaterial;
   lighting: Lighting;
+  guideMode: GuideMode = 'clay';
+  private customGuideMap: THREE.Texture | null = null;
+  private customGuideApplyAo = true;
+  private semanticAoColors: Float32Array | null = null;
+  private semanticAoWhiteBase = false;
 
-  constructor(private readonly gpu: Gpu, private readonly level: Level, lighting: Lighting = OUTDOOR, size = 1024) {
+  constructor(private readonly gpu: Gpu, private readonly level: Level, lighting: Lighting = OUTDOOR, size = 1024, guide: GuideMode = 'clay') {
     this.material = new THREE.MeshStandardMaterial({ color: 0xc8c8c8, roughness: 0.92, metalness: 0, side: THREE.DoubleSide });
     this.mesh = new THREE.Mesh(level.geometry, this.material);
     this.mesh.castShadow = true;
@@ -150,13 +241,52 @@ export class ClayRenderer {
     this.hdr = this.makeHdr(size);
     this.aoRaw = byteTarget(size, size);
     this.aoBlur = byteTarget(size, size);
+    const objRadius = Math.max(0.1, level.bounds.getSize(new THREE.Vector3()).length() * 0.5);
+    const ssaoRadius = THREE.MathUtils.clamp(objRadius * 0.35, 0.12, 0.9);
     this.output = passMaterial(OUTPUT_FRAG, { src: { value: null }, ao: { value: null }, aoStrength: { value: 0.85 },
       toneMappingExposure: { value: 1 } });
     this.aoMat = passMaterial(AO_FRAG, { gPos: { value: null }, gNrm: { value: null }, viewProj: { value: new THREE.Matrix4() },
-      camPos: { value: new THREE.Vector3() }, radius: { value: 0.9 }, kernel: { value: aoKernel() } });
+      camPos: { value: new THREE.Vector3() }, radius: { value: ssaoRadius }, kernel: { value: aoKernel() } });
     this.blurMat = passMaterial(BLUR_FRAG, { src: { value: null }, texel: { value: new THREE.Vector2(1 / size, 1 / size) } });
     this.lighting = lighting;
     this.setLighting(lighting);
+    if (guide !== 'clay') this.setGuide(guide);
+  }
+
+  /**
+   * Switch unpainted guide rendering between plain grey `'clay'` and `'semantic-ao'` (glTF part colours or embedded
+   * base-colour map modulated by 3D openness/AO and convex curvature).
+   */
+  setGuide(mode: GuideMode, opts: { map?: THREE.Texture | null; applyAo?: boolean } = {}) {
+    this.guideMode = mode;
+    if (opts.map !== undefined) this.customGuideMap = opts.map;
+    if (opts.applyAo !== undefined) this.customGuideApplyAo = opts.applyAo;
+    const g = this.level.geometry;
+    if (mode === 'clay') {
+      if (g.getAttribute('color')) g.deleteAttribute('color');
+      this.material.color.setHex(0xc8c8c8);
+      this.material.map = null;
+      this.material.vertexColors = false;
+      this.material.needsUpdate = true;
+      return;
+    }
+    const activeMap = this.customGuideMap ?? this.level.baseColorMap ?? null;
+    const useWhiteBase = Boolean(activeMap);
+    const applyAo = this.customGuideMap ? this.customGuideApplyAo : true;
+    this.material.color.setHex(0xffffff);
+    this.material.map = activeMap;
+    if (!applyAo && useWhiteBase) {
+      if (g.getAttribute('color')) g.deleteAttribute('color');
+      this.material.vertexColors = false;
+    } else {
+      if (!this.semanticAoColors || this.semanticAoWhiteBase !== useWhiteBase || this.semanticAoColors.length !== g.getAttribute('position').count * 3) {
+        this.semanticAoColors = buildSemanticAoVertexColors(this.level, { useWhiteBase, applyAo });
+        this.semanticAoWhiteBase = useWhiteBase;
+      }
+      g.setAttribute('color', new THREE.Float32BufferAttribute(new Float32Array(this.semanticAoColors), 3));
+      this.material.vertexColors = true;
+    }
+    this.material.needsUpdate = true;
   }
 
   private makeHdr(size: number) {
@@ -184,6 +314,11 @@ export class ClayRenderer {
     cam.updateProjectionMatrix();
     this.sun.castShadow = !l.overcast;
     this.sun.shadow.needsUpdate = true;
+    const neutralStudio = Math.abs(l.sky[0] - l.sky[1]) < 0.01 && Math.abs(l.sky[1] - l.sky[2]) < 0.01;
+    this.sun.color.setHex(neutralStudio ? 0xffffff : 0xfff4e6);
+    this.fill.color.setHex(neutralStudio ? 0xf2f2f2 : 0xdfe6f0);
+    this.hemi.color.setHex(neutralStudio ? 0xf6f6f6 : 0xc4d6f2);
+    this.hemi.groundColor.setHex(neutralStudio ? 0xc2c2c2 : 0xa09e9a);
     this.hemi.intensity = l.skyIntensity;
     this.skyColor.setRGB(...l.sky);
     this.output.uniforms.toneMappingExposure.value = l.exposure;
@@ -227,12 +362,18 @@ export class ClayRenderer {
   setHighlight(part: number | null) {
     const g = this.level.geometry;
     if (part === null) {
+      if (this.guideMode !== 'clay') {
+        this.setGuide(this.guideMode);
+        return;
+      }
       if (!g.getAttribute('color')) return;
       g.deleteAttribute('color');
       this.material.vertexColors = false;
       this.material.needsUpdate = true;
       return;
     }
+    this.material.map = null;
+    this.material.color.setHex(0xc8c8c8);
     const label = g.getAttribute('label');
     let color = g.getAttribute('color') as THREE.BufferAttribute | undefined;
     if (!color) {

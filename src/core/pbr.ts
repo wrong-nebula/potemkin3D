@@ -1,12 +1,12 @@
 /* Modified from Patch Trompe by the Potemkin contributors; see NOTICE and PROVENANCE.md. */
 import { runMaterial } from '../providers/fal';
 import { MATERIAL_MODEL } from '../providers/models';
-import { isLocalRoute, type ProviderOptions } from '../providers/router';
+import { hasFalAccess, isLocalRoute, type ProviderOptions } from '../providers/router';
 import type { Engine } from './engine';
 import { bitmapToRGBA, toCanvas } from './image';
-import { buildAlignedMaps, unpackLinearPbrChannels, type AlignedMapSource } from './aligned-maps';
+import { buildAlignedMaps, unpackLinearPbrChannels, type AlignedMapSource, type ToksvigStats } from './aligned-maps';
 import { layoutHash } from './layout';
-import { materialResponse, suggestMaterialPreset, type MaterialAssignments } from './material-presets';
+import { MATERIAL_PRESETS, materialResponse, suggestMaterialPreset, type MaterialAssignments } from './material-presets';
 import type { Level } from './scene';
 import { cellWeights, surfaceWeights } from './surface-weights';
 
@@ -31,9 +31,11 @@ export interface PbrOptions {
   mode?: 'auto' | 'intrinsic' | 'patina';
   /** Convex-edge wear & bare-metal exposure strength in `[0, 1]` (default 0.65). */
   wear?: number;
+  /** Baked Toksvig normal-variance-to-roughness anti-aliasing strength (`0` = off, `1` = physically calibrated default). */
+  toksvig?: number;
 }
 
-export const DEFAULT_PBR: PbrOptions = { size: 4096, seed: 7, strength: 1, baseRoughness: 0.88, roughnessGain: 0.9, parallel: 4, mode: 'auto', wear: 0.65 };
+export const DEFAULT_PBR: PbrOptions = { size: 4096, seed: 7, strength: 1, baseRoughness: 0.88, roughnessGain: 0.9, parallel: 4, mode: 'auto', wear: 0.65, toksvig: 1 };
 
 export interface PbrMaps {
   size: number;
@@ -47,21 +49,27 @@ export interface PbrMaps {
   /** Retained source fields let presets be changed without another prediction or cumulative filtering. */
   source?: AlignedMapSource;
   strength?: number;
+  /** Baked Toksvig specular anti-aliasing summary & strength used when building `orm`. */
+  toksvig?: ToksvigStats;
+  toksvigStrength?: number;
 }
 
 export function pbrMetadata(maps: PbrMaps) {
   const source = maps.source;
-  let metalSum = 0, metalPixels = 0, total = 0;
+  let roughSum = 0, metalSum = 0, metalPixels = 0, total = 0;
   for (let i = 0; i < maps.orm.length; i += 4) {
     if (!maps.orm[i + 3]) continue;
     total++;
+    roughSum += maps.orm[i + 1] / 255;
     const m = maps.orm[i + 2] / 255;
     metalSum += m;
     if (m >= 0.35) metalPixels++;
   }
   return { size: maps.size, tiles: maps.tiles, cost: maps.cost, seconds: maps.seconds, strength: maps.strength,
+    meanRoughness: total ? +(roughSum / total).toFixed(4) : 0,
     meanMetalness: total ? +(metalSum / total).toFixed(4) : 0,
     metallicShare: total ? +(metalPixels / total).toFixed(4) : 0,
+    ...(maps.toksvig?.applied ? { toksvigLift: maps.toksvig.meanRoughnessDelta } : {}),
     ...(source ? { source: { size: source.size, layoutHash: source.layoutHash, kind: source.kind,
       roughnessBase: source.roughnessBase, defaultRoughness: source.defaultRoughness,
       roughnessMode: source.roughnessMode,
@@ -302,14 +310,181 @@ export function alignedHeightSource(raw: Uint8ClampedArray, mask: Uint8Array, si
   return { size, layoutHash: uvHash, kind: 'predicted-height', height, roughness, roughnessBase: 128 / 255, defaultRoughness: baseRoughness };
 }
 
-const BARE_METAL_RE = /\b(bare|polished|brushed|forged|stainless|chrome|brass|bronze|copper|steel|iron|aluminum|aluminium|titanium|metal|blade|barrel|anvil|chain|pipe|girder|beam|rail|hinge|bolt|rivet)\b/i;
-const COATED_METAL_RE = /\b(painted[- ]?metal|locker|cabinet|console|hull|chassis|armour|armor|visor|turret|rover|mech|robot|gantry|crane|shutter|door[- ]?frame|window[- ]?frame|grille|vent|duct)\b/i;
-const DIELECTRIC_RE = /\b(stone|sandstone|limestone|brick|plaster|stucco|concrete|cement|cobble|paving|tile|terracotta|ceramic|wood|timber|plank|board|bark|leaf|leaves|foliage|grass|moss|sand|dirt|soil|cloth|fabric|canvas|tarp|leather|skin|flesh)\b/i;
+const COPPER_ALLOY_RE = /\b(copper|bronze|gunmetal|brass|bell[- ]?metal|patina|verdigris)\b/i;
+const POLISHED_METAL_RE = /\b(chrome|chromium|mirror|polished|burnished|nickel|silver|gold)\b/i;
+const MACHINED_METAL_RE = /\b(machined|turned|lathe|brushed|stainless|spindle|stem|shaft|piston|rod|blade|barrel|aluminum|aluminium|titanium)\b/i;
+const CAST_ROUGH_METAL_RE = /\b(cast[- ]?iron|forged|wrought|galvanized|galvanised|zinc|weathered[- ]?iron|heavy[- ]?iron|raw[- ]?iron|iron|bolt|bolts|nut|nuts|rivet|rivets|flange|chain|anvil|girder|beam|rail|hinge|pipe|yoke)\b/i;
+const BARE_METAL_RE = /\b(bare|polished|brushed|forged|stainless|chrome|chromium|brass|bronze|gunmetal|copper|steel|iron|aluminum|aluminium|titanium|metal|blade|barrel|anvil|chain|pipe|girder|beam|rail|hinge|bolt|bolts|nut|nuts|rivet|rivets|spindle|stem|shaft|rod|galvanized|galvanised|zinc|nickel|silver|gold)\b/i;
+const COATED_METAL_RE = /\b(painted[- ]?metal|painted[- ]?iron|painted[- ]?steel|coated[- ]?metal|coated[- ]?steel|powder[- ]?coated|lacquered[- ]?metal|locker|cabinet|console|hull|chassis|armour|armor|visor|turret|rover|mech|robot|gantry|crane|shutter|door[- ]?frame|window[- ]?frame|grille|vent|duct)\b/i;
+const GLAZED_ENAMEL_RE = /\b(enamel|glazed|ceramic|porcelain|glass|lens|dial|gauge[- ]?face|tile|tiled|terracotta|vitreous)\b/i;
+const ELASTOMER_GASKET_RE = /\b(rubber|gasket|packing|graphite|neoprene|silicone|seal|o[- ]?ring|hose|tire|tyre|plastic|polymer|vinyl|bakelite|pvc|acrylic|resin|leather|asphalt|tarmac|tar|bitumen|carbon)\b/i;
+const WOOD_RE = /\b(wood|wooden|timber|plank|board|bark|cypress|oak|pine|cedar|plywood)\b/i;
+const FABRIC_RE = /\b(cloth|fabric|canvas|tarp|rope|cord|linen|cotton|wool|felt|carpet|rug|moss|leaf|leaves|foliage|grass)\b/i;
+const DIELECTRIC_RE = /\b(stone|sandstone|limestone|granite|marble|slate|brick|plaster|stucco|concrete|cement|mortar|grout|cobble|paving|tile|terracotta|ceramic|porcelain|enamel|glass|wood|wooden|timber|plank|board|bark|leaf|leaves|foliage|grass|moss|sand|dirt|soil|clay|cloth|fabric|canvas|tarp|rope|cord|leather|skin|flesh|rubber|gasket|graphite|packing|plastic|polymer|vinyl|bakelite|foam|asphalt|tarmac)\b/i;
+const WEATHERED_MOD_RE = /\b(weathered|aged|oxidized|oxidised|tarnished|rusty|rusted|corroded|grimy|dirty|antique|rough|matte|chalky|cast|forged|raw|heavy|patina|worn|dockyard|industrial)\b/i;
+const OILED_MOD_RE = /\b(oil|oiled|oily|grease|greased|greasy|lubricated|wet|damp)\b/i;
+const GLOSS_MOD_RE = /\b(polished|gloss|glossy|mirror|chrome|burnished|lacquer|lacquered)\b/i;
+
+export interface GltfMaterialPrior {
+  roughness: number;
+  metalness: number;
+  authored?: boolean;
+}
+
+export interface MaterialPrior {
+  baseMetal: number;
+  wearMetal: number;
+  baseRough: number;
+  coated: boolean;
+  dielectric: boolean;
+  copperAlloy: boolean;
+  oiled: boolean;
+  materialClass:
+    | 'bare-metal'
+    | 'copper-alloy'
+    | 'coated-metal'
+    | 'glazed'
+    | 'elastomer'
+    | 'mineral'
+    | 'wood'
+    | 'fabric'
+    | 'authored'
+    | 'unknown';
+}
 
 /**
- * Lightweight intrinsic-decomposition PBR estimator conditioned on consolidated `albedo` + 3D `geometry` (`pos`, `nrm`),
- * geometry prepasses (`openness`, `curvature`, `faceClass`) and part semantics (`labels`, `presets`).
- * Produces aligned `height` (preserving POM), `roughness`, `metalness`, `refinedNormal` and `edgeWear` in one atlas layout.
+ * Resolve a physically calibrated material prior for a part label from:
+ * 1. Explicit artist preset (`presets`), refined by surface-finish words in `rawName` (oxidized, weathered, oiled, cast, machined).
+ * 2. Rich semantic material taxonomy (copper alloys, bare ferrous/machined metals, painted/coated metals, elastomers/gaskets, enamel/glazed, timber, fabric, mineral).
+ * 3. Authored glTF material PBR factors (`gltfPrior`) on generically named meshes.
+ */
+export function classifyMaterialPrior(
+  rawName: string,
+  presets: MaterialAssignments,
+  baseRoughness: number,
+  gltfPrior?: GltfMaterialPrior,
+): MaterialPrior {
+  const name = rawName ?? '';
+  const explicit = presets[name];
+  const assigned = explicit ?? suggestMaterialPreset(name);
+  const resp = materialResponse(name, presets);
+  const isWeathered = WEATHERED_MOD_RE.test(name);
+  const isOiled = OILED_MOD_RE.test(name);
+  const isGloss = GLOSS_MOD_RE.test(name);
+  const isCopper = COPPER_ALLOY_RE.test(name);
+
+  if (assigned === 'metal') {
+    let baseRough = 0.36;
+    let baseMetal = Math.max(0.86, resp.metalness ?? 0.88);
+    if (POLISHED_METAL_RE.test(name)) {
+      baseRough = 0.20;
+      baseMetal = 0.96;
+    } else if (isCopper) {
+      baseRough = isWeathered ? 0.50 : 0.44;
+      baseMetal = isWeathered ? 0.82 : 0.88;
+    } else if (MACHINED_METAL_RE.test(name)) {
+      baseRough = isOiled ? 0.36 : isWeathered ? 0.42 : 0.34;
+      baseMetal = isOiled ? 0.84 : 0.90;
+    } else if (CAST_ROUGH_METAL_RE.test(name)) {
+      baseRough = isWeathered ? 0.52 : 0.46;
+      baseMetal = isWeathered ? 0.82 : 0.86;
+    }
+    return {
+      baseMetal,
+      wearMetal: 0.96,
+      baseRough,
+      coated: false,
+      dielectric: false,
+      copperAlloy: isCopper,
+      oiled: isOiled,
+      materialClass: isCopper ? 'copper-alloy' : 'bare-metal',
+    };
+  }
+  if (assigned === 'painted-metal') {
+    const baseRough = isGloss ? 0.36 : isWeathered ? 0.62 : 0.54;
+    return {
+      baseMetal: 0,
+      wearMetal: 0.82,
+      baseRough,
+      coated: true,
+      dielectric: false,
+      copperAlloy: false,
+      oiled: isOiled,
+      materialClass: 'coated-metal',
+    };
+  }
+  if (assigned === 'hard-surface') {
+    const bare = BARE_METAL_RE.test(name) && !/\bpainted\b/i.test(name);
+    return {
+      baseMetal: bare ? 0.84 : 0,
+      wearMetal: bare ? 0.94 : 0.68,
+      baseRough: bare ? (isWeathered ? 0.48 : 0.38) : (isWeathered ? 0.58 : 0.48),
+      coated: !bare,
+      dielectric: false,
+      copperAlloy: isCopper,
+      oiled: isOiled,
+      materialClass: bare ? (isCopper ? 'copper-alloy' : 'bare-metal') : 'coated-metal',
+    };
+  }
+  if (assigned) {
+    const presetRough = MATERIAL_PRESETS[assigned].roughness;
+    const baseRough = assigned === 'glazed-tile' && isWeathered ? Math.max(presetRough, 0.40) : presetRough;
+    const materialClass = assigned === 'glazed-tile' ? 'glazed' : assigned === 'timber' ? 'wood' : assigned === 'fabric' ? 'fabric' : 'mineral';
+    return {
+      baseMetal: 0,
+      wearMetal: 0,
+      baseRough,
+      coated: false,
+      dielectric: true,
+      copperAlloy: false,
+      oiled: isOiled,
+      materialClass,
+    };
+  }
+
+  // Unassigned semantic taxonomy (checked in physical specificity order so rubber gaskets & enamel dials never leak into metal).
+  if (ELASTOMER_GASKET_RE.test(name)) {
+    const baseRough = isOiled ? 0.52 : /\b(plastic|bakelite|acrylic|vinyl|resin)\b/i.test(name) ? 0.46 : 0.74;
+    return { baseMetal: 0, wearMetal: 0, baseRough, coated: false, dielectric: true, copperAlloy: false, oiled: isOiled, materialClass: 'elastomer' };
+  }
+  if (GLAZED_ENAMEL_RE.test(name)) {
+    return { baseMetal: 0, wearMetal: 0, baseRough: isWeathered ? 0.44 : 0.34, coated: false, dielectric: true, copperAlloy: false, oiled: isOiled, materialClass: 'glazed' };
+  }
+  if (COATED_METAL_RE.test(name) || (/\b(painted|coated|lacquered)\b/i.test(name) && BARE_METAL_RE.test(name))) {
+    const baseRough = isGloss ? 0.36 : isWeathered ? 0.62 : 0.54;
+    return { baseMetal: 0, wearMetal: 0.80, baseRough, coated: true, dielectric: false, copperAlloy: false, oiled: isOiled, materialClass: 'coated-metal' };
+  }
+  if (DIELECTRIC_RE.test(name) && !BARE_METAL_RE.test(name)) {
+    const materialClass = WOOD_RE.test(name) ? 'wood' : FABRIC_RE.test(name) ? 'fabric' : 'mineral';
+    const baseRough = materialClass === 'wood' ? 0.68 : materialClass === 'fabric' ? 0.88 : baseRoughness;
+    return { baseMetal: 0, wearMetal: 0, baseRough, coated: false, dielectric: true, copperAlloy: false, oiled: isOiled, materialClass };
+  }
+  if (isCopper) {
+    const baseRough = isGloss ? 0.24 : isWeathered ? 0.50 : 0.44;
+    return { baseMetal: isWeathered ? 0.82 : 0.88, wearMetal: 0.96, baseRough, coated: false, dielectric: false, copperAlloy: true, oiled: isOiled, materialClass: 'copper-alloy' };
+  }
+  if (BARE_METAL_RE.test(name) && !/\bpainted\b/i.test(name)) {
+    let baseMetal = 0.88, baseRough = 0.38;
+    if (POLISHED_METAL_RE.test(name)) { baseMetal = 0.96; baseRough = 0.20; }
+    else if (MACHINED_METAL_RE.test(name)) { baseMetal = isOiled ? 0.84 : 0.90; baseRough = isOiled ? 0.36 : isWeathered ? 0.42 : 0.34; }
+    else if (CAST_ROUGH_METAL_RE.test(name)) { baseMetal = isWeathered ? 0.82 : 0.86; baseRough = isWeathered ? 0.54 : 0.46; }
+    return { baseMetal, wearMetal: 0.96, baseRough, coated: false, dielectric: false, copperAlloy: false, oiled: isOiled, materialClass: 'bare-metal' };
+  }
+  if (gltfPrior?.authored) {
+    const m = Math.min(1, Math.max(0, gltfPrior.metalness));
+    const r = Math.min(0.96, Math.max(0.16, gltfPrior.roughness));
+    const dielectric = m < 0.15;
+    const coated = m >= 0.15 && m < 0.55;
+    return { baseMetal: m, wearMetal: dielectric ? 0 : Math.max(0.75, m), baseRough: r, coated, dielectric, copperAlloy: false, oiled: isOiled, materialClass: 'authored' };
+  }
+  return { baseMetal: -1, wearMetal: 0.45, baseRough: baseRoughness, coated: false, dielectric: false, copperAlloy: false, oiled: isOiled, materialClass: 'unknown' };
+}
+
+/**
+ * Material-aware intrinsic-decomposition PBR estimator (#6) conditioned on consolidated `albedo` + 3D `geometry` (`pos`, `nrm`),
+ * geometry prepasses (`openness`, `curvature`, `faceClass`), part semantics (`labels`, `presets`), and authored glTF `partPbr`.
+ * Decomposes iron-oxide rust, copper/bronze verdigris patina, chipped-paint bare-metal exposure, dark cavity grime & oil sheen,
+ * aligned `height` (preserving POM), `roughness` (absolute physical scale), `metalness`, `refinedNormal` and `edgeWear`.
  */
 export function estimateIntrinsicPbr(
   albedo: ArrayLike<number>,
@@ -320,6 +495,7 @@ export function estimateIntrinsicPbr(
     size: number;
     labels: string[];
     presets?: MaterialAssignments;
+    partPbr?: readonly GltfMaterialPrior[];
     openness?: ArrayLike<number>;
     curvature?: ArrayLike<number>;
     faceClass?: ArrayLike<number>;
@@ -341,46 +517,60 @@ export function estimateIntrinsicPbr(
   const refinedNormal = new Uint8ClampedArray(N * 4);
   const edgeWear = new Uint8ClampedArray(N * 4);
 
-  // Per-part semantic metallicity & roughness priors.
-  const partPrior = labels.map((raw) => {
-    const name = raw ?? '';
-    const assigned = presets[name] ?? suggestMaterialPreset(name);
-    const resp = materialResponse(name, presets);
-    if (assigned === 'metal') return { baseMetal: Math.max(0.88, resp.metalness ?? 0.9), wearMetal: 0.96, baseRough: resp.roughness, coated: false, dielectric: false };
-    if (assigned === 'painted-metal') return { baseMetal: 0.06, wearMetal: 0.78, baseRough: resp.roughness, coated: true, dielectric: false };
-    if (assigned === 'hard-surface') return { baseMetal: BARE_METAL_RE.test(name) ? 0.82 : 0.08, wearMetal: 0.65, baseRough: resp.roughness, coated: true, dielectric: false };
-    if (assigned) return { baseMetal: 0, wearMetal: 0, baseRough: resp.roughness, coated: false, dielectric: true };
-    if (DIELECTRIC_RE.test(name) && !BARE_METAL_RE.test(name)) return { baseMetal: 0, wearMetal: 0, baseRough: baseRoughness, coated: false, dielectric: true };
-    if (BARE_METAL_RE.test(name) && !/\bpainted\b/i.test(name)) return { baseMetal: 0.86, wearMetal: 0.95, baseRough: 0.34, coated: false, dielectric: false };
-    if (COATED_METAL_RE.test(name) || /\bpainted\b/i.test(name)) return { baseMetal: 0.06, wearMetal: 0.74, baseRough: 0.46, coated: true, dielectric: false };
-    return { baseMetal: -1, wearMetal: 0.45, baseRough: baseRoughness, coated: false, dielectric: false };
-  });
+  const partPrior = labels.map((raw, idx) => classifyMaterialPrior(raw, presets, baseRoughness, opts.partPbr?.[idx]));
+  const fallbackPrior: MaterialPrior = { baseMetal: -1, wearMetal: 0.45, baseRough: baseRoughness, coated: false, dielectric: false, copperAlloy: false, oiled: false, materialClass: 'unknown' };
 
-  // Precompute luminance & chroma + 2-texel island-interior trust so UV borders never produce false normal bevels.
+  // Precompute integer part IDs, luminance, saturation, rust/verdigris oxide cues, and per-part mean saturation in one linear pass.
+  const partIds = new Int16Array(N);
   const lum = new Float32Array(N);
   const sat = new Float32Array(N);
   const rust = new Float32Array(N);
+  const verdigris = new Float32Array(N);
   const trust = new Float32Array(N);
+  const partSatSum = new Float64Array(Math.max(1, labels.length));
+  const partSatCnt = new Uint32Array(Math.max(1, labels.length));
+
   for (let i = 0; i < N; i++) {
+    const valid = mask[i] && geometry.nrm[4 * i + 3] >= 0.5;
+    const pIdx = valid ? Math.max(0, Math.round(geometry.pos[4 * i + 3]) - 1) : -1;
+    partIds[i] = pIdx;
     const r = albedo[4 * i] / 255, g = albedo[4 * i + 1] / 255, b = albedo[4 * i + 2] / 255;
     const y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
     lum[i] = y;
     const hi = Math.max(r, g, b), lo = Math.min(r, g, b);
-    sat[i] = hi > 1e-4 ? (hi - lo) / hi : 0;
-    // Warm orange-brown oxide detection: rust is dielectric and rough even on steel/iron parts!
-    rust[i] = r > g * 1.22 && g > b * 1.12 && sat[i] > 0.28 && y < 0.58
-      ? Math.min(1, ((r - b) / Math.max(0.08, hi)) * 1.3)
+    const s = hi > 1e-4 ? (hi - lo) / hi : 0;
+    sat[i] = s;
+    if (pIdx >= 0 && pIdx < partSatCnt.length) {
+      partSatSum[pIdx] += s;
+      partSatCnt[pIdx]++;
+    }
+    // Smooth continuous iron-oxide rust / yellow-ochre FeOOH / warm-tan oxide detection (applied only to non-copper parts below;
+    // bare ferrous steel/iron is strictly achromatic, so even subtle warm tan/ochre tint is dielectric oxide, NEVER metallic gold!).
+    const warmChroma = (r - b) / Math.max(0.08, hi);
+    const warmHue = r >= g * 1.01 && g >= b * 1.02 && y < 0.76;
+    const deepHue = r >= g * 1.20 && r >= b * 1.32 && y < 0.56;
+    if (warmHue || deepHue) {
+      const t = Math.min(1, Math.max(0, (warmChroma - 0.055) / (0.185 - 0.055)));
+      const smooth = t * t * (3 - 2 * t);
+      rust[i] = deepHue ? Math.max(smooth, Math.min(1, warmChroma * 1.65)) : smooth;
+    } else {
+      rust[i] = 0;
+    }
+    // Powdery turquoise / sea-green copper carbonate verdigris (gated to copper/bronze alloys below so teal paint isn't affected).
+    verdigris[i] = g > r * 1.18 && b > r * 1.08 && s > 0.20 && y > 0.16 && y < 0.82
+      ? Math.min(1, ((Math.min(g, b) - r) / Math.max(0.08, hi)) * 2.2)
       : 0;
   }
+  const partMeanSat = Float32Array.from(partSatSum, (sum, k) => (partSatCnt[k] ? sum / partSatCnt[k] : 0));
 
   for (let y = 0; y < size; y++) {
     for (let x = 0; x < size; x++) {
       const i = y * size + x;
-      if (!mask[i] || geometry.nrm[4 * i + 3] < 0.5) continue;
+      if (partIds[i] < 0) continue;
       let ok = 1;
       for (const [dx, dy] of [[-1, 0], [1, 0], [0, -1], [0, 1], [-2, 0], [2, 0], [0, -2], [0, 2]] as const) {
         const nx = x + dx, ny = y + dy;
-        if (nx < 0 || ny < 0 || nx >= size || ny >= size || !mask[ny * size + nx] || geometry.nrm[4 * (ny * size + nx) + 3] < 0.5) {
+        if (nx < 0 || ny < 0 || nx >= size || ny >= size || partIds[ny * size + nx] < 0) {
           ok = Math.abs(dx) + Math.abs(dy) <= 1 ? 0 : Math.min(ok, 0.45);
         }
       }
@@ -388,27 +578,81 @@ export function estimateIntrinsicPbr(
     }
   }
 
-  // Smooth luminance over a 5x5 same-normal neighbourhood to separate fine surface relief/grooves from broad colour changes.
-  const smoothLum = Float32Array.from(lum);
+  // Resolution-aware separable same-part, same-normal bilateral smoothing (`macroStep = 1` at <=2K, `2` at 4K, `4` at 8K)
+  // so sand-cast grit, flaking paint ledges, and rust pitting retain physical micro-relief across 2K, 4K, and 8K atlases.
+  const macroStep = Math.max(1, Math.round(size / 2048));
+  const tapOffsets = macroStep > 1
+    ? [-2 * macroStep, -macroStep, -1, 1, macroStep, 2 * macroStep]
+    : [-2, -1, 1, 2];
+  const tmpLum = Float32Array.from(lum);
+  const { nrm } = geometry;
   for (let y = 0; y < size; y++) {
+    const row = y * size;
     for (let x = 0; x < size; x++) {
-      const i = y * size + x;
+      const i = row + x;
       if (!trust[i]) continue;
-      const pIdx = Math.round(geometry.pos[4 * i + 3]) - 1;
+      const pIdx = partIds[i];
+      const ni = 4 * i;
+      const nx0 = nrm[ni], ny0 = nrm[ni + 1], nz0 = nrm[ni + 2];
       let acc = lum[i] * 2, wSum = 2;
-      for (let dy = -2; dy <= 2; dy++) {
-        for (let dx = -2; dx <= 2; dx++) {
-          if (!dx && !dy) continue;
-          const nx = x + dx, ny = y + dy;
-          if (nx < 0 || ny < 0 || nx >= size || ny >= size) continue;
-          const j = ny * size + nx;
-          if (!mask[j] || Math.round(geometry.pos[4 * j + 3]) - 1 !== pIdx) continue;
-          const dot = geometry.nrm[4 * i] * geometry.nrm[4 * j] + geometry.nrm[4 * i + 1] * geometry.nrm[4 * j + 1] + geometry.nrm[4 * i + 2] * geometry.nrm[4 * j + 2];
-          if (dot < 0.88) continue;
-          acc += lum[j]; wSum += 1;
-        }
+      for (let t = 0; t < tapOffsets.length; t++) {
+        const xx = x + tapOffsets[t];
+        if (xx < 0 || xx >= size) continue;
+        const j = row + xx;
+        if (partIds[j] !== pIdx) continue;
+        const nj = 4 * j;
+        if (nx0 * nrm[nj] + ny0 * nrm[nj + 1] + nz0 * nrm[nj + 2] < 0.85) continue;
+        acc += lum[j]; wSum += 1;
+      }
+      tmpLum[i] = acc / wSum;
+    }
+  }
+  const smoothLum = Float32Array.from(tmpLum);
+  for (let y = 0; y < size; y++) {
+    const row = y * size;
+    for (let x = 0; x < size; x++) {
+      const i = row + x;
+      if (!trust[i]) continue;
+      const pIdx = partIds[i];
+      const ni = 4 * i;
+      const nx0 = nrm[ni], ny0 = nrm[ni + 1], nz0 = nrm[ni + 2];
+      let acc = tmpLum[i] * 2, wSum = 2;
+      for (let t = 0; t < tapOffsets.length; t++) {
+        const yy = y + tapOffsets[t];
+        if (yy < 0 || yy >= size) continue;
+        const j = yy * size + x;
+        if (partIds[j] !== pIdx) continue;
+        const nj = 4 * j;
+        if (nx0 * nrm[nj] + ny0 * nrm[nj + 1] + nz0 * nrm[nj + 2] < 0.85) continue;
+        acc += tmpLum[j]; wSum += 1;
       }
       smoothLum[i] = acc / wSum;
+    }
+  }
+
+  // Zero-extra-memory coarse separable band (`coarseStep = 3 * macroStep`, i.e. ±12/±24 px at 8K):
+  // reuse `tmpLum` for horizontal coarse smooth, then evaluate vertical coarse smooth on the fly in the main loop.
+  const coarseStep = macroStep * 3;
+  const coarseTaps = [-2 * coarseStep, -coarseStep, coarseStep, 2 * coarseStep];
+  for (let y = 0; y < size; y++) {
+    const row = y * size;
+    for (let x = 0; x < size; x++) {
+      const i = row + x;
+      if (!trust[i]) { tmpLum[i] = smoothLum[i]; continue; }
+      const pIdx = partIds[i];
+      const ni = 4 * i;
+      const nx0 = nrm[ni], ny0 = nrm[ni + 1], nz0 = nrm[ni + 2];
+      let acc = smoothLum[i] * 2, wSum = 2;
+      for (let t = 0; t < 4; t++) {
+        const xx = x + coarseTaps[t];
+        if (xx < 0 || xx >= size) continue;
+        const j = row + xx;
+        if (partIds[j] !== pIdx) continue;
+        const nj = 4 * j;
+        if (nx0 * nrm[nj] + ny0 * nrm[nj + 1] + nz0 * nrm[nj + 2] < 0.85) continue;
+        acc += smoothLum[j]; wSum += 1;
+      }
+      tmpLum[i] = acc / wSum;
     }
   }
 
@@ -422,72 +666,140 @@ export function estimateIntrinsicPbr(
       refinedNormal[i] = refinedNormal[i + 1] = 128; refinedNormal[i + 2] = refinedNormal[i + 3] = 255;
       edgeWear[i + 3] = 255;
 
-      if (!mask[p] || geometry.nrm[i + 3] < 0.5) continue;
-      const label = Math.max(0, Math.round(geometry.pos[i + 3]) - 1);
-      const prior = partPrior[label] ?? { baseMetal: -1, wearMetal: 0.45, baseRough: baseRoughness, coated: false, dielectric: false };
+      const label = partIds[p];
+      if (label < 0) continue;
+      const prior = partPrior[label] ?? fallbackPrior;
       const open = opts.openness ? opts.openness[p] : 0.78;
       const curv = opts.curvature ? opts.curvature[p] : 0;
       const cls = opts.faceClass ? Math.round(opts.faceClass[p]) : 1;   // 5 = hard-surface
 
-      // Local normal crease + high-pass luminance contrast across same-part neighbours.
-      let microVar = 0, nCrease = 0, gradX = 0, gradY = 0, nNbr = 0;
-      const sameNormalLum = (nx: number, ny: number): number => {
+      // Local normal crease + multi-scale high-pass & medium-pass luminance contrast across same-part neighbours.
+      let microVar = 0, nCrease = 0, nNbr = 0;
+      const nx0 = nrm[i], ny0 = nrm[i + 1], nz0 = nrm[i + 2];
+      const sameNormalLum = (nx: number, ny: number, countVar = true): number => {
         if (nx < 0 || ny < 0 || nx >= size || ny >= size) return lum[p];
         const j = ny * size + nx;
-        if (!mask[j] || Math.round(geometry.pos[4 * j + 3]) - 1 !== label) return lum[p];
-        const dot = geometry.nrm[i] * geometry.nrm[4 * j] + geometry.nrm[i + 1] * geometry.nrm[4 * j + 1] + geometry.nrm[i + 2] * geometry.nrm[4 * j + 2];
-        if (dot < 0.88) { nCrease = Math.max(nCrease, 1 - Math.max(0, dot)); return lum[p]; }
-        microVar += Math.abs(lum[j] - lum[p]);
-        nNbr++;
+        if (partIds[j] !== label) return lum[p];
+        const nj = 4 * j;
+        const dot = nx0 * nrm[nj] + ny0 * nrm[nj + 1] + nz0 * nrm[nj + 2];
+        if (dot < 0.85) { if (countVar) nCrease = Math.max(nCrease, 1 - Math.max(0, dot)); return lum[p]; }
+        if (countVar) { microVar += Math.abs(lum[j] - lum[p]); nNbr++; }
         return lum[j];
       };
       const lL = sameNormalLum(x - 1, y), lR = sameNormalLum(x + 1, y);
       const lD = sameNormalLum(x, y - 1), lU = sameNormalLum(x, y + 1);
-      gradX = (lR - lL) * trust[p];
-      gradY = (lU - lD) * trust[p];
+      let gradX = (lR - lL) * trust[p];
+      let gradY = (lU - lD) * trust[p];
+      if (macroStep > 1) {
+        const mL = sameNormalLum(x - macroStep, y, false), mR = sameNormalLum(x + macroStep, y, false);
+        const mD = sameNormalLum(x, y - macroStep, false), mU = sameNormalLum(x, y + macroStep, false);
+        const step2 = macroStep * 2;
+        const cL = sameNormalLum(x - step2, y, false), cR = sameNormalLum(x + step2, y, false);
+        const cD = sameNormalLum(x, y - step2, false), cU = sameNormalLum(x, y + step2, false);
+        gradX = (0.35 * (lR - lL) + 0.70 * (mR - mL) + 0.65 * (cR - cL)) * trust[p];
+        gradY = (0.35 * (lU - lD) + 0.70 * (mU - mD) + 0.65 * (cU - cD)) * trust[p];
+      }
       const meanVar = nNbr > 0 ? microVar / nNbr : 0;
+      const highPass = (lum[p] - smoothLum[p]) * trust[p];
+      let coarseAcc = tmpLum[p] * 2, coarseW = 2;
+      if (trust[p] > 0) {
+        for (let t = 0; t < 4; t++) {
+          const yy = y + coarseTaps[t];
+          if (yy < 0 || yy >= size) continue;
+          const j = yy * size + x;
+          if (partIds[j] !== label) continue;
+          const nj = 4 * j;
+          if (nx0 * nrm[nj] + ny0 * nrm[nj + 1] + nz0 * nrm[nj + 2] < 0.85) continue;
+          coarseAcc += tmpLum[j]; coarseW += 1;
+        }
+      }
+      const medPass = (smoothLum[p] - coarseAcc / coarseW) * trust[p];
 
       // 1. Convex-edge wear (`edgeWear` R): exposed ridges (`curv * open` + 3D dihedral creases + bright chip edges).
-      const chip = Math.max(0, lum[p] - smoothLum[p]) * 2.2;
+      const chip = Math.max(0, highPass) * 2.2;
       const wear = Math.min(1, Math.max(0, wearGain * (0.75 * curv * Math.max(0.25, open) + 0.45 * nCrease * open + 0.35 * chip * (curv > 0.08 ? 1 : 0.25))));
       edgeWear[i] = edgeWear[i + 1] = edgeWear[i + 2] = Math.round(255 * wear);
 
-      // 2. Metallicity (`metalness` B): semantic/class prior modulated by oxidation/cavity grime and convex edge wear.
+      // 2. Physical surface-state cues: iron-oxide rust (ferrous/coated parts), copper/bronze verdigris patina, chipped-paint bare metal, cavity grime/oil.
+      const oxide = prior.copperAlloy ? verdigris[p] : rust[p];
+      const r0 = albedo[i] / 255, g0 = albedo[i + 1] / 255, b0 = albedo[i + 2] / 255;
+      const isAchromaticSteel = sat[p] < 0.09 && lum[p] > 0.42 && lum[p] < 0.88 && oxide < 0.06 && g0 <= Math.max(r0, b0) * 1.03;
+      const paintedChipCue = prior.coated && partMeanSat[label] > 0.14 && isAchromaticSteel
+        ? Math.min(1, ((0.09 - sat[p]) / 0.09) * Math.min(1, (lum[p] - 0.42) / 0.16) * (curv > 0.04 || highPass > 0.03 ? 1.0 : 0.65))
+        : 0;
+      // On coated iron/yoke parts, convex ridge curvature ONLY exposes bare metal where the pixel actually shows
+      // bright, achromatic bare steel (never on intact/faded slate-teal paint, dark charcoal, or warm rusty iron!).
+      const bareSteelMask = prior.coated && isAchromaticSteel
+        ? Math.min(1, ((0.09 - sat[p]) / 0.09) * Math.min(1, (lum[p] - 0.42) / 0.16))
+        : 0;
+      const exposedBare = prior.coated ? Math.min(1, Math.max(wear * bareSteelMask, paintedChipCue * 0.92)) : 0;
+      const oilPool = prior.oiled && open < 0.65 && lum[p] < 0.22 && sat[p] < 0.24
+        ? Math.min(1, (0.65 - open) * 1.8 * ((0.22 - lum[p]) / 0.22))
+        : 0;
+
+      // 3. Metallicity (`metalness` B): crisp physical separation — intact coated paint stays strictly dielectric (`0`),
+      // while genuine bare chips/worn edges transition cleanly to bare steel; bare metals stay strongly metallic outside deep crevices/oxide.
       let mVal = prior.baseMetal;
       if (mVal < 0) {
-        // Unnamed part: infer from `hard-surface` semantic class + low chroma metallic reflectance cues.
         const achromaticSheen = cls === 5 && sat[p] < 0.18 && lum[p] > 0.18 && lum[p] < 0.85 ? 0.62 : 0;
         mVal = achromaticSheen;
       }
       if (!prior.dielectric) {
-        if (prior.coated) mVal = Math.max(mVal, wear * prior.wearMetal);
-        else if (mVal > 0) mVal = Math.min(1, mVal + 0.12 * wear);
-        // Rust and deep dark cavity grime are non-metallic oxides/dirt.
-        const cavityDirt = Math.max(0, 0.5 - open) * (lum[p] < 0.25 ? 1.4 : 0.5);
-        mVal *= (1 - 0.88 * rust[p]) * Math.max(0.15, 1 - cavityDirt);
+        if (prior.coated) {
+          const tChip = Math.min(1, Math.max(0, (exposedBare - 0.34) / (0.62 - 0.34)));
+          const chipMask = tChip * tChip * (3 - 2 * tChip);
+          mVal = Math.max(mVal, chipMask * prior.wearMetal);
+        } else if (mVal > 0) {
+          mVal = Math.min(1, mVal + 0.10 * wear * Math.max(0, 1 - oxide * 2.5));
+        }
+        const deepCrevice = open < 0.38 && lum[p] < 0.16 ? (0.38 - open) * 1.6 * ((0.16 - lum[p]) / 0.16) : 0;
+        const tOxKill = Math.min(1, Math.max(0, (oxide - 0.08) / 0.24));
+        const oxKeep = Math.max(0, 1 - Math.min(1, oxide * 1.25)) * (1 - 0.88 * (tOxKill * tOxKill * (3 - 2 * tOxKill)));
+        mVal *= oxKeep * Math.max(0.28, 1 - deepCrevice) * (1 - 0.55 * oilPool);
       } else {
         mVal = 0;
       }
       mVal = Math.min(1, Math.max(0, mVal));
       metalness[i + 2] = metalness[i] = metalness[i + 1] = Math.round(255 * mVal);
 
-      // 3. Roughness (`roughness` G, centered around `baseRoughness`): micro-variance + cavity dirt + rust - edge wear - metallic sheen.
-      const detailRough = (meanVar - 0.035) * 2.4 * roughnessGain * trust[p];
-      const cavityRough = 0.14 * (1 - open);
-      const effBase = prior.baseRough + rust[p] * Math.max(0.22, 0.84 - prior.baseRough);
-      const metalSmooth = mVal * (0.18 - 0.12 * meanVar);
-      const absRough = Math.min(0.98, Math.max(0.12, effBase + detailRough + cavityRough - metalSmooth - 0.10 * wear));
-      roughness[i + 1] = Math.max(12, Math.min(252, Math.round(absRough * 255)));
+      // 4. Absolute physical roughness (`roughness` G): calibrated base + matte oxide crust + micro-grain + cavity grime - bare chip/edge burnish.
+      // Decouple roughness lift (`oxideRough`) from hair-trigger metallic-gold kill (`oxide`): thin dusty brown tarnish
+      // (`warmChroma 0.06–0.22`) stays strictly dielectric without spiking into clipped pure-white roughness blotches,
+      // while thick saturated FeOOH ochre rust (`warmChroma >= 0.34`) and copper verdigris rise smoothly to matte ~0.80–0.84.
+      const hi0 = Math.max(r0, g0, b0);
+      const wc0 = (r0 - b0) / Math.max(0.08, hi0);
+      const tRustR = Math.min(1, Math.max(0, (wc0 - 0.19) / (0.37 - 0.19)));
+      const oxideRough = prior.copperAlloy ? verdigris[p] : oxide * (tRustR * tRustR * (3 - 2 * tRustR));
+      let effBase = prior.baseRough;
+      if (exposedBare > 0) effBase -= exposedBare * Math.max(0, effBase - 0.32) * 0.78;
+      if (oxideRough > 0) {
+        const targetOxRough = prior.copperAlloy ? 0.84 : 0.80;
+        effBase += oxideRough * Math.max(0, targetOxRough - effBase);
+      }
+      const rawDetailRough = (meanVar - 0.03) * 1.8 * roughnessGain * trust[p] * (1 - 0.45 * exposedBare);
+      const detailRough = oxideRough > 0.25 ? Math.max(0, Math.min(0.05, rawDetailRough)) : rawDetailRough;
+      const cavityRough = oilPool > 0.2
+        ? -0.06 * oilPool + 0.05 * (1 - open)
+        : 0.10 * (1 - open);
+      const wearSmooth = wear * (prior.dielectric ? 0.04 : prior.coated ? 0.05 : 0.09) * Math.max(0, 1 - oxide * 2.5);
+      const absRough = Math.min(0.88, Math.max(0.14, effBase + detailRough + cavityRough - wearSmooth));
+      roughness[i + 1] = Math.max(18, Math.min(226, Math.round(absRough * 255)));
 
-      // 4. Intrinsic groove/relief `height` (preserving POM!) and crisp `refinedNormal`.
-      const highPass = (lum[p] - smoothLum[p]) * trust[p];
-      // Dark thin seams/grout/panel-lines recess strongly; bright specks rise gently so painted highlights don't bulge.
-      const hDelta = highPass < 0 ? highPass * 210 : highPass * 95;
-      height[i] = height[i + 1] = height[i + 2] = Math.max(12, Math.min(244, Math.round(128 + hDelta - wear * 8)));
+      // 5. Multi-scale intrinsic groove/relief `height` (preserving POM!) and tactile `refinedNormal`.
+      // Crisp high-frequency sand-cast iron pores, pits, and machined grooves (`highPass` + `refinedNormal`),
+      // while keeping broad tonal mottling (`medPass`) strongly attenuated on coated iron so paint stains never wrinkle.
+      const coatedMedScale = prior.coated ? 0.44 : 0.82;
+      const rawHDelta =
+        (highPass < 0 ? highPass * 440 : highPass * 290 * (1 - 0.85 * paintedChipCue)) +
+        (medPass < 0 ? medPass * 210 : medPass * 145 * (1 - 0.88 * paintedChipCue)) * coatedMedScale;
+      const surfaceStep = oxideRough * 16 - paintedChipCue * 10 - wear * 3 + (open - 0.5) * 18;
+      height[i] = height[i + 1] = height[i + 2] = Math.max(12, Math.min(244, Math.round(128 + rawHDelta + surfaceStep)));
 
-      let mnx = -gradX * 2.6, mny = gradY * 2.6;
+      const chipAtten = Math.max(0.12, 1 - 0.88 * paintedChipCue);
+      const gradScale = (prior.coated ? 3.2 : 4.0) * chipAtten;
+      let mnx = -gradX * gradScale, mny = gradY * gradScale;
       const mMag = Math.hypot(mnx, mny);
-      if (mMag > 0.75) { mnx *= 0.75 / mMag; mny *= 0.75 / mMag; }
+      if (mMag > 0.55) { mnx *= 0.55 / mMag; mny *= 0.55 / mMag; }
       const mnz = Math.sqrt(Math.max(0.2, 1 - mnx * mnx - mny * mny));
       refinedNormal[i] = Math.round((mnx * 0.5 + 0.5) * 255);
       refinedNormal[i + 1] = Math.round((mny * 0.5 + 0.5) * 255);
@@ -506,6 +818,8 @@ export function estimateIntrinsicPbr(
     edgeWear,
     roughnessBase: baseRoughness,
     defaultRoughness: baseRoughness,
+    roughnessMode: 'absolute',
+    bakedPresets: { ...presets },
   };
 }
 
@@ -540,17 +854,19 @@ export async function makePbr(engine: Engine, opts: Partial<PbrOptions> = {}, on
     size,
     labels: engine.level.labels,
     presets: engine.materialPresets,
+    partPbr: engine.level.partPbr,
     ...pre,
     baseRoughness: o.baseRoughness,
     roughnessGain: o.roughnessGain,
     wear: o.wear,
   });
 
-  const useIntrinsicOnly = o.mode === 'intrinsic' || (o.mode !== 'patina' && isLocalRoute(providerOpts));
+  const toksvigStrength = o.toksvig ?? DEFAULT_PBR.toksvig ?? 1;
+  const useIntrinsicOnly = o.mode === 'intrinsic' || (o.mode !== 'patina' && (isLocalRoute(providerOpts) || !hasFalAccess(providerOpts)));
   if (useIntrinsicOnly) {
     onProgress?.(1, 1);
-    const maps = buildAlignedMaps(intrinsic, geom, engine.level.labels, engine.materialPresets, o.strength);
-    return { size, ...maps, source: intrinsic, strength: o.strength, tiles: 1, cost: 0, seconds: (performance.now() - t0) / 1000 };
+    const maps = buildAlignedMaps(intrinsic, geom, engine.level.labels, engine.materialPresets, o.strength, toksvigStrength);
+    return { size, ...maps, source: intrinsic, strength: o.strength, toksvigStrength, tiles: 1, cost: 0, seconds: (performance.now() - t0) / 1000 };
   }
 
   const source = toCanvas(data, size, size);
@@ -593,8 +909,8 @@ export async function makePbr(engine: Engine, opts: Partial<PbrOptions> = {}, on
     refinedNormal: intrinsic.refinedNormal,
     edgeWear: intrinsic.edgeWear,
   };
-  const maps = buildAlignedMaps(sourceMaps, geom, engine.level.labels, engine.materialPresets, o.strength);
-  return { size, ...maps, source: sourceMaps, strength: o.strength, tiles: todo.length, cost: (todo.length * sent * sent * MATERIAL_MODEL.price) / 1e6,
+  const maps = buildAlignedMaps(sourceMaps, geom, engine.level.labels, engine.materialPresets, o.strength, toksvigStrength);
+  return { size, ...maps, source: sourceMaps, strength: o.strength, toksvigStrength, tiles: todo.length, cost: (todo.length * sent * sent * MATERIAL_MODEL.price) / 1e6,
     seconds: (performance.now() - t0) / 1000 };
 }
 

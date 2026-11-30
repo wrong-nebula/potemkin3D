@@ -57,6 +57,25 @@ export class Gpu {
     r.setRenderTarget(prevTarget, prevLayer);
   }
 
+  private syncTarget?: THREE.WebGLRenderTarget;
+  private readonly syncPixel = new Uint8Array(4);
+
+  /**
+   * Wait for every GPU command issued so far (a one-texel readback; the command stream runs in order). Only for
+   * profiling (core/profile.ts), to charge GPU work to the stage that issued it rather than to the next readback.
+   */
+  sync(target?: THREE.WebGLRenderTarget) {
+    // a read from a target with work pending on it waits for that work, and the GPU runs commands in order
+    if (target && !(target as THREE.WebGLArrayRenderTarget).isWebGLArrayRenderTarget) {
+      const half = target.texture.type === THREE.HalfFloatType || target.texture.type === THREE.FloatType;
+      this.renderer.readRenderTargetPixels(target, 0, 0, 1, 1, half ? this.syncFloat : this.syncPixel);
+      return;
+    }
+    this.syncTarget ??= new THREE.WebGLRenderTarget(1, 1, { depthBuffer: false });
+    this.renderer.readRenderTargetPixels(this.syncTarget, 0, 0, 1, 1, this.syncPixel);
+  }
+  private readonly syncFloat = new Float32Array(4);
+
   /** RGBA8 readback. Rows come back bottom-up (GL order); `topDown` flips them to image order. */
   readU8(rt: THREE.WebGLRenderTarget, index = 0, topDown = true): Uint8ClampedArray {
     if (this.renderer.getContext().isContextLost()) throw new Error('WebGL context lost');

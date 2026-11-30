@@ -74,21 +74,32 @@ export function viewFaces(pos: Float32Array, nrm: Float32Array, size: number, op
   // per cell: is most of it geometry, and does a silhouette or crease run through it?
   const geo = new Uint16Array(G * G), edge = new Uint8Array(G * G), total = new Uint16Array(G * G);
   const normal = new Float32Array(G * G * 3);   // summed normals per cell
+  const cellOfX = new Int32Array(size);
+  for (let x = 0; x < size; x++) cellOfX[x] = Math.min(G - 1, Math.floor(x / k));
+  const crease = o.crease, depthJump = o.depthJump;
   for (let y = 0; y < size; y++) {
     const cy = Math.min(G - 1, Math.floor(y / k));
+    const rowCell = cy * G, lastRow = y + 1 >= size;
     for (let x = 0; x < size; x++) {
-      const i = 4 * (y * size + x), c = cy * G + Math.min(G - 1, Math.floor(x / k));
+      const i = 4 * (y * size + x), c = rowCell + cellOfX[x];
       total[c]++;
       if (nrm[i + 3] < 0.5) continue;
       geo[c]++;
-      normal[3 * c] += nrm[i]; normal[3 * c + 1] += nrm[i + 1]; normal[3 * c + 2] += nrm[i + 2];
-      const d0 = pos[i + 3];
-      for (let n = 0; n < 2; n++) {
-        const xx = n === 0 ? x + 1 : x, yy = n === 0 ? y : y + 1;
-        if (xx >= size || yy >= size) continue;
-        const j = 4 * (yy * size + xx);
-        const dot = nrm[i] * nrm[j] + nrm[i + 1] * nrm[j + 1] + nrm[i + 2] * nrm[j + 2];
-        if (nrm[j + 3] < 0.5 || Math.abs(d0 - pos[j + 3]) > o.depthJump * d0 + 0.02 || dot < o.crease) { edge[c] = 1; break; }
+      const n0 = nrm[i], n1 = nrm[i + 1], n2 = nrm[i + 2];
+      normal[3 * c] += n0; normal[3 * c + 1] += n1; normal[3 * c + 2] += n2;
+      if (edge[c]) continue;   // already crossed by an edge: the tests below could only set it again
+      const d0 = pos[i + 3], jump = depthJump * d0 + 0.02;
+      // right neighbour, then the one below: an edge runs through the cell where either is off the surface, at
+      // another depth, or turned away by more than the crease
+      if (x + 1 < size) {
+        const j = i + 4;
+        const dd = d0 - pos[j + 3];
+        if (nrm[j + 3] < 0.5 || (dd < 0 ? -dd : dd) > jump || n0 * nrm[j] + n1 * nrm[j + 1] + n2 * nrm[j + 2] < crease) { edge[c] = 1; continue; }
+      }
+      if (!lastRow) {
+        const j = i + 4 * size;
+        const dd = d0 - pos[j + 3];
+        if (nrm[j + 3] < 0.5 || (dd < 0 ? -dd : dd) > jump || n0 * nrm[j] + n1 * nrm[j + 1] + n2 * nrm[j + 2] < crease) edge[c] = 1;
       }
     }
   }

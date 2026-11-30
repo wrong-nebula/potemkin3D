@@ -161,4 +161,23 @@ describe('Planner → Actor → Critic budget, approval & MCP hooks (item 10)',(
     expect(hooks.unrealMcp.arguments.materialWorkflow).toBe('ORM_POM');
     expect(readAgentMemory(root).repairPatterns.topUp.meanScoreDelta).toBeCloseTo(18.4,1);
   });
+
+  it('supports native openrouter provider schemas, paid-step gating, and sk-or-v1 redaction',()=>{
+    const w=workflow.parse({
+      steps:[
+        {op:'provider',options:{provider:'openrouter',openrouterModel:'bytedance-seed/seedream-5-5'}},
+        {op:'run',saveAs:'or-run',options:{firstModel:'seedream-5.5',fillModel:'flux3-klein',provider:'openrouter'}},
+        {op:'pbr',options:{mode:'auto'}},
+      ],
+    });
+    expect(paidSteps(w)).toEqual(['run']);
+    const patina=workflow.parse({
+      steps:[
+        {op:'provider',options:{provider:'openrouter'}},
+        {op:'pbr',options:{mode:'patina'}},
+      ],
+    });
+    expect(paidSteps(patina)).toEqual(['pbr']);
+    expect(redact('leaked sk-or-v1-0123456789abcdef0123456789abcdef token')).toBe('leaked [redacted] token');
+  });
 });

@@ -531,6 +531,7 @@ export function formatCommandMarkdown(command, data) {
       `| Node.js | **${data.nodeSupported ? 'PASS' : 'WARN'}** | \`v${data.node}\` |`,
       `| Headless Chromium | **${data.browserInstalled ? 'PASS' : 'MISSING'}** | Source: \`${data.browserSource}\` |`,
       `| Cloud \`FAL_KEY\` | ${data.falKeyConfigured ? 'Configured' : 'Not set (local $0 available)'} | Server-side env |`,
+      `| Cloud \`OPENROUTER_API_KEY\` | ${data.openRouterKeyConfigured ? 'Configured' : 'Not set'} | Native OpenRouter provider |`,
       `| Local model endpoint | ${data.localModelUrl ? `\`${data.localModelUrl}\`` : 'Auto-probe loopback'} | \`LOCAL_MODEL_URL\` |`,
       `| Baked scene viewers | **${data.scenes ? 'READY' : 'MISSING'}** | \`deploy/potemkin3d\` |`,
       '',

@@ -64,7 +64,7 @@ export async function executeJob(kind,input,ctx) {
     const context=await browser.newContext({viewport:{width:1280,height:720},serviceWorkers:'block'});
     await context.route('**/*',route=>{
       const u=new URL(route.request().url());
-      if(!input.allowPaid && (/\/api\/fal\//.test(u.pathname)||/(^|\.)fal\.(ai|run|media)$/.test(u.hostname)))return route.abort('blockedbyclient');
+      if(!input.allowPaid && (/\/api\/(?:fal|openrouter)\//.test(u.pathname)||/(^|\.)fal\.(ai|run|media)$/.test(u.hostname)||/(^|\.)openrouter\.ai$/.test(u.hostname)))return route.abort('blockedbyclient');
       return route.continue();
     });
     const page=await openApp(context,url,{onEvent:ctx.event,onLog:message=>ctx.event({type:'browser-log',message})});
@@ -96,11 +96,11 @@ export async function executeJob(kind,input,ctx) {
       if(step.saveAs && fs.existsSync(path.join(ROOT,'runs',step.saveAs)) && (step.op==='run'||step.saveAs!==currentRun))
         throw new AutomationError('RUN_EXISTS','Run ID already exists; use loadRun and topUp to resume it');
       if(['run','topUp'].includes(step.op))args=[{...defaults,...step.options,plan:{...defaults.plan,...step.options?.plan}},undefined,step.saveAs];
-      else if(['parts','ground','props'].includes(step.op))args=[step.options??{},undefined,step.saveAs];
+      else if(['parts','ground','props','covisCleanup'].includes(step.op))args=[step.options??{},undefined,step.saveAs];
       else if(step.op==='repair')args=[step.regions,undefined,step.saveAs,step.dry??false];
       else if(step.op==='groundNotes')args=[step.notes,undefined,step.saveAs];
       else if(step.op==='nameParts')args=[step.style??defaults.style];
-      else if(['provider','plan','quote','projection','consolidate','uvRefine','texfusion','gaussianField','sdsPolish','ao','pbr','exportPbr','materialMaps','pick','promptTest','critique'].includes(step.op))args=[step.options??{}];
+      else if(['provider','plan','quote','projection','consolidate','heal','uvRefine','texfusion','gaussianField','sdsPolish','ao','pbr','exportPbr','materialMaps','pick','promptTest','critique'].includes(step.op))args=[step.options??{}];
       else if(step.op==='walk')args=[step.options===null?null:step.options??{}];
       else if(step.op==='floorDetail')args=[step.options??undefined];
       else if(step.op==='materialPresets')args=[step.assignments];

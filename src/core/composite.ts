@@ -33,17 +33,62 @@ export function paintedFromState(mask: Uint8ClampedArray): Uint8Array {
  */
 export function untouched(state: Uint8ClampedArray, gen: Uint8ClampedArray, area: Uint8Array, w: number, h: number,
   tol = 6, r = 3): Uint8Array {
-  const d = new Float32Array(w * h);
-  for (let i = 0; i < d.length; i++) {
-    const p = 4 * i;
-    d[i] = Math.max(Math.abs(gen[p] - state[p]), Math.abs(gen[p + 1] - state[p + 1]), Math.abs(gen[p + 2] - state[p + 2]));
+  // The largest channel difference per pixel (whole numbers 0..255), box-summed over the (2r+1)² window clipped to
+  // the image, divided by the window's pixel count: integer sums, so this is exact, and the mean is compared as
+  // the float32 it always was.
+  const n = w * h;
+  const d = new Int32Array(n);
+  for (let i = 0, p = 0; i < n; i++, p += 4) {
+    const a = gen[p] - state[p], b = gen[p + 1] - state[p + 1], c = gen[p + 2] - state[p + 2];
+    const x = a < 0 ? -a : a, y = b < 0 ? -b : b, z = c < 0 ? -c : c;
+    d[i] = x > y ? (x > z ? x : z) : (y > z ? y : z);
   }
-  const all = new Uint8Array(w * h).fill(1);
-  const rgb = new Uint8ClampedArray(w * h * 4);
-  for (let i = 0; i < d.length; i++) rgb[4 * i] = Math.min(255, d[i]);
-  const m = maskedBlur(rgb, all, w, h, r);
-  const out = new Uint8Array(w * h);
-  for (let i = 0; i < out.length; i++) out[i] = area[i] && m[3 * i] < tol ? 1 : 0;
+  const rows = boxSumRows(d, w, h, r);
+  const sums = boxSumCols(rows, w, h, r);
+  const out = new Uint8Array(n);
+  for (let y = 0; y < h; y++) {
+    const cy = Math.min(h - 1, y + r) - Math.max(0, y - r) + 1;
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x;
+      if (!area[i]) continue;
+      const cx = Math.min(w - 1, x + r) - Math.max(0, x - r) + 1;
+      if (Math.fround(sums[i] / (cx * cy)) < tol) out[i] = 1;
+    }
+  }
+  return out;
+}
+
+/** Sum of `a` over a window of `r` either side along each row, clipped to the row (whole numbers, exact). */
+function boxSumRows(a: Int32Array, w: number, h: number, r: number): Int32Array {
+  const out = new Int32Array(a.length);
+  const lead = Math.min(r, w - 1);
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    let acc = 0;
+    for (let k = 0; k <= lead; k++) acc += a[row + k];
+    for (let x = 0; x < w; x++) {
+      out[row + x] = acc;
+      const add = x + r + 1, sub = x - r;
+      if (add < w) acc += a[row + add];
+      if (sub >= 0) acc -= a[row + sub];
+    }
+  }
+  return out;
+}
+
+/** The same along columns, swept row by row so the image is read in memory order. */
+function boxSumCols(a: Int32Array, w: number, h: number, r: number): Int32Array {
+  const out = new Int32Array(a.length);
+  const acc = new Int32Array(w);
+  const lead = Math.min(r, h - 1);
+  for (let k = 0; k <= lead; k++) for (let x = 0, o = k * w; x < w; x++) acc[x] += a[o + x];
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    for (let x = 0; x < w; x++) out[row + x] = acc[x];
+    const add = y + r + 1, sub = y - r;
+    if (add < h) for (let x = 0, o = add * w; x < w; x++) acc[x] += a[o + x];
+    if (sub >= 0) for (let x = 0, o = sub * w; x < w; x++) acc[x] -= a[o + x];
+  }
   return out;
 }
 
@@ -53,16 +98,28 @@ export function dilate(m: Uint8Array, w: number, h: number, r: number): Uint8Arr
   const tmp = new Uint8Array(m.length);
   const out = new Uint8Array(m.length);
   for (let y = 0; y < h; y++) {
+    const row = y * w;
     let run = -1e9;
-    for (let x = 0; x < w; x++) { if (m[y * w + x]) run = x; tmp[y * w + x] = x - run <= r ? 1 : 0; }
+    for (let x = 0; x < w; x++) { if (m[row + x]) run = x; tmp[row + x] = x - run <= r ? 1 : 0; }
     run = 1e9;
-    for (let x = w - 1; x >= 0; x--) { if (m[y * w + x]) run = x; if (run - x <= r) tmp[y * w + x] = 1; }
+    for (let x = w - 1; x >= 0; x--) { if (m[row + x]) run = x; if (run - x <= r) tmp[row + x] = 1; }
   }
-  for (let x = 0; x < w; x++) {
-    let run = -1e9;
-    for (let y = 0; y < h; y++) { if (tmp[y * w + x]) run = y; out[y * w + x] = y - run <= r ? 1 : 0; }
-    run = 1e9;
-    for (let y = h - 1; y >= 0; y--) { if (tmp[y * w + x]) run = y; if (run - y <= r) out[y * w + x] = 1; }
+  // Columns: the nearest set row above and below each pixel, tracked for every column at once, row by row.
+  const above = new Int32Array(w).fill(-1e9);
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      if (tmp[row + x]) above[x] = y;
+      out[row + x] = y - above[x] <= r ? 1 : 0;
+    }
+  }
+  const below = above.fill(1e9);
+  for (let y = h - 1; y >= 0; y--) {
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      if (tmp[row + x]) below[x] = y;
+      if (below[x] - y <= r) out[row + x] = 1;
+    }
   }
   return out;
 }
@@ -75,32 +132,69 @@ export function distanceTo(seed: Uint8Array, w: number, h: number): Float32Array
   const INF = 1e9;
   const d = new Float32Array(w * h);
   for (let i = 0; i < d.length; i++) d[i] = seed[i] ? 0 : INF;
-  const a = 1, b = Math.SQRT2;
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      const i = y * w + x;
-      let v = d[i];
-      if (x > 0) v = Math.min(v, d[i - 1] + a);
-      if (y > 0) {
-        v = Math.min(v, d[i - w] + a);
-        if (x > 0) v = Math.min(v, d[i - w - 1] + b);
-        if (x < w - 1) v = Math.min(v, d[i - w + 1] + b);
-      }
-      d[i] = v;
-    }
+  // Each candidate is computed in float64 from the float32 neighbour and kept if smaller, exactly as
+  // `Math.min(v, d[j] + a)` chains do, and stored as float32 once per pixel. Edge columns are handled apart so the
+  // inner loop has no bounds tests.
+  const b = Math.SQRT2;
+  if (w === 1) {
+    for (let y = 1; y < h; y++) { const t = d[y - 1] + 1; if (t < d[y]) d[y] = t; }
+    for (let y = h - 2; y >= 0; y--) { const t = d[y + 1] + 1; if (t < d[y]) d[y] = t; }
+    return d;
   }
-  for (let y = h - 1; y >= 0; y--) {
-    for (let x = w - 1; x >= 0; x--) {
-      const i = y * w + x;
-      let v = d[i];
-      if (x < w - 1) v = Math.min(v, d[i + 1] + a);
-      if (y < h - 1) {
-        v = Math.min(v, d[i + w] + a);
-        if (x < w - 1) v = Math.min(v, d[i + w + 1] + b);
-        if (x > 0) v = Math.min(v, d[i + w - 1] + b);
-      }
+  // forward pass: row 0 looks left only
+  for (let x = 1; x < w; x++) { const t = d[x - 1] + 1; if (t < d[x]) d[x] = t; }
+  for (let y = 1; y < h; y++) {
+    const row = y * w;
+    // x = 0: up, up-right
+    let i = row;
+    let v = d[i], t = d[i - w] + 1;
+    if (t < v) v = t;
+    t = d[i - w + 1] + b; if (t < v) v = t;
+    d[i] = v;
+    for (let x = 1; x < w - 1; x++) {
+      i = row + x;
+      v = d[i];
+      t = d[i - 1] + 1; if (t < v) v = t;
+      t = d[i - w] + 1; if (t < v) v = t;
+      t = d[i - w - 1] + b; if (t < v) v = t;
+      t = d[i - w + 1] + b; if (t < v) v = t;
       d[i] = v;
     }
+    // x = w - 1: left, up, up-left
+    i = row + w - 1;
+    v = d[i];
+    t = d[i - 1] + 1; if (t < v) v = t;
+    t = d[i - w] + 1; if (t < v) v = t;
+    t = d[i - w - 1] + b; if (t < v) v = t;
+    d[i] = v;
+  }
+  // backward pass: the last row looks right only
+  const last = (h - 1) * w;
+  for (let x = w - 2; x >= 0; x--) { const t = d[last + x + 1] + 1; if (t < d[last + x]) d[last + x] = t; }
+  for (let y = h - 2; y >= 0; y--) {
+    const row = y * w;
+    // x = w - 1: down, down-left
+    let i = row + w - 1;
+    let v = d[i], t = d[i + w] + 1;
+    if (t < v) v = t;
+    t = d[i + w - 1] + b; if (t < v) v = t;
+    d[i] = v;
+    for (let x = w - 2; x >= 1; x--) {
+      i = row + x;
+      v = d[i];
+      t = d[i + 1] + 1; if (t < v) v = t;
+      t = d[i + w] + 1; if (t < v) v = t;
+      t = d[i + w + 1] + b; if (t < v) v = t;
+      t = d[i + w - 1] + b; if (t < v) v = t;
+      d[i] = v;
+    }
+    // x = 0: right, down, down-right
+    i = row;
+    v = d[i];
+    t = d[i + 1] + 1; if (t < v) v = t;
+    t = d[i + w] + 1; if (t < v) v = t;
+    t = d[i + w + 1] + b; if (t < v) v = t;
+    d[i] = v;
   }
   return d;
 }
@@ -159,30 +253,69 @@ export function maskedBlur(src: Uint8ClampedArray, mask: Uint8Array, w: number, 
     num[3 * i] = src[4 * i]; num[3 * i + 1] = src[4 * i + 1]; num[3 * i + 2] = src[4 * i + 2];
     den[i] = 1;
   }
-  const pass = (a: Float32Array, ch: number, horizontal: boolean) => {
-    const out = new Float32Array(a.length);
-    const n = horizontal ? w : h, lines = horizontal ? h : w;
-    const acc = new Float64Array(ch);
-    for (let l = 0; l < lines; l++) {
-      const idx = (k: number) => (horizontal ? l * w + k : k * w + l);
-      acc.fill(0);
-      for (let k = 0; k < Math.min(r, n - 1) + 1; k++) for (let c = 0; c < ch; c++) acc[c] += a[ch * idx(k) + c];
-      for (let k = 0; k < n; k++) {
-        for (let c = 0; c < ch; c++) out[ch * idx(k) + c] = acc[c];
-        const add = k + r + 1, sub = k - r;
-        if (add < n) for (let c = 0; c < ch; c++) acc[c] += a[ch * idx(add) + c];
-        if (sub >= 0) for (let c = 0; c < ch; c++) acc[c] -= a[ch * idx(sub) + c];
+  const n2 = boxPassCols(boxPassRows(num, w, h, 3, r), w, h, 3, r);
+  const d2 = boxPassCols(boxPassRows(den, w, h, 1, r), w, h, 1, r);
+  for (let i = 0; i < w * h; i++) {
+    const d = d2[i] > 1e-6 ? d2[i] : 0;
+    const o = 3 * i;
+    if (d) { n2[o] = n2[o] / d; n2[o + 1] = n2[o + 1] / d; n2[o + 2] = n2[o + 2] / d; }
+    else { n2[o] = 0; n2[o + 1] = 0; n2[o + 2] = 0; }
+  }
+  return n2;
+}
+
+/**
+ * Running-sum box filter of `ch`-channel float rows, `r` either side, clipped at the ends: float64 sums, each
+ * written out as float32 before the add and the subtract that move it on.
+ */
+function boxPassRows(a: Float32Array, w: number, h: number, ch: number, r: number): Float32Array {
+  const out = new Float32Array(a.length);
+  const lead = Math.min(r, w - 1);
+  const rowLen = w * ch;
+  if (ch === 1) {
+    for (let y = 0; y < h; y++) {
+      const row = y * w;
+      let acc = 0;
+      for (let k = 0; k <= lead; k++) acc += a[row + k];
+      for (let x = 0; x < w; x++) {
+        out[row + x] = acc;
+        const add = x + r + 1, sub = x - r;
+        if (add < w) acc += a[row + add];
+        if (sub >= 0) acc -= a[row + sub];
       }
     }
     return out;
-  };
-  const n2 = pass(pass(num, 3, true), 3, false);
-  const d2 = pass(pass(den, 1, true), 1, false);
-  for (let i = 0; i < w * h; i++) {
-    const d = d2[i] > 1e-6 ? d2[i] : 0;
-    for (let c = 0; c < 3; c++) n2[3 * i + c] = d ? n2[3 * i + c] / d : 0;
   }
-  return n2;
+  for (let y = 0; y < h; y++) {
+    const row = y * rowLen;
+    let a0 = 0, a1 = 0, a2 = 0;
+    for (let k = 0; k <= lead; k++) { const o = row + 3 * k; a0 += a[o]; a1 += a[o + 1]; a2 += a[o + 2]; }
+    for (let x = 0; x < w; x++) {
+      const o = row + 3 * x;
+      out[o] = a0; out[o + 1] = a1; out[o + 2] = a2;
+      const add = x + r + 1, sub = x - r;
+      if (add < w) { const q = row + 3 * add; a0 += a[q]; a1 += a[q + 1]; a2 += a[q + 2]; }
+      if (sub >= 0) { const q = row + 3 * sub; a0 -= a[q]; a1 -= a[q + 1]; a2 -= a[q + 2]; }
+    }
+  }
+  return out;
+}
+
+/** The same along columns, all columns at once, swept row by row (the same sums, in the same order, per column). */
+function boxPassCols(a: Float32Array, w: number, h: number, ch: number, r: number): Float32Array {
+  const out = new Float32Array(a.length);
+  const rowLen = w * ch;
+  const acc = new Float64Array(rowLen);
+  const lead = Math.min(r, h - 1);
+  for (let k = 0; k <= lead; k++) for (let x = 0, o = k * rowLen; x < rowLen; x++) acc[x] += a[o + x];
+  for (let y = 0; y < h; y++) {
+    const row = y * rowLen;
+    for (let x = 0; x < rowLen; x++) out[row + x] = acc[x];
+    const add = y + r + 1, sub = y - r;
+    if (add < h) for (let x = 0, o = add * rowLen; x < rowLen; x++) acc[x] += a[o + x];
+    if (sub >= 0) for (let x = 0, o = sub * rowLen; x < rowLen; x++) acc[x] -= a[o + x];
+  }
+  return out;
 }
 
 /**
@@ -196,16 +329,18 @@ export function pushPull(val: Float32Array, wt: Float32Array, w: number, h: numb
     const F = levels[levels.length - 1];
     const cw = Math.max(1, Math.ceil(F.w / 2)), ch = Math.max(1, Math.ceil(F.h / 2));
     const v = new Float32Array(cw * ch * 3), a = new Float32Array(cw * ch);
+    const Fv = F.v, Fa = F.a, Fw = F.w, Fh = F.h;
     for (let y = 0; y < ch; y++) {
       for (let x = 0; x < cw; x++) {
+        // the four fine cells in the order (0,0), (1,0), (0,1), (1,1), skipping those past the edge
         let s0 = 0, s1 = 0, s2 = 0, sa = 0;
-        for (let dy = 0; dy < 2; dy++) {
-          for (let dx = 0; dx < 2; dx++) {
-            const fx = 2 * x + dx, fy = 2 * y + dy;
-            if (fx >= F.w || fy >= F.h) continue;
-            const j = fy * F.w + fx, wj = F.a[j];
-            s0 += F.v[3 * j] * wj; s1 += F.v[3 * j + 1] * wj; s2 += F.v[3 * j + 2] * wj; sa += wj;
-          }
+        const fx0 = 2 * x, fy0 = 2 * y, inX = fx0 + 1 < Fw, inY = fy0 + 1 < Fh;
+        let j = fy0 * Fw + fx0, wj = Fa[j];
+        s0 += Fv[3 * j] * wj; s1 += Fv[3 * j + 1] * wj; s2 += Fv[3 * j + 2] * wj; sa += wj;
+        if (inX) { j = fy0 * Fw + fx0 + 1; wj = Fa[j]; s0 += Fv[3 * j] * wj; s1 += Fv[3 * j + 1] * wj; s2 += Fv[3 * j + 2] * wj; sa += wj; }
+        if (inY) {
+          j = (fy0 + 1) * Fw + fx0; wj = Fa[j]; s0 += Fv[3 * j] * wj; s1 += Fv[3 * j + 1] * wj; s2 += Fv[3 * j + 2] * wj; sa += wj;
+          if (inX) { j = (fy0 + 1) * Fw + fx0 + 1; wj = Fa[j]; s0 += Fv[3 * j] * wj; s1 += Fv[3 * j + 1] * wj; s2 += Fv[3 * j + 2] * wj; sa += wj; }
         }
         const k = y * cw + x;
         if (sa > 0) { v[3 * k] = s0 / sa; v[3 * k + 1] = s1 / sa; v[3 * k + 2] = s2 / sa; }
@@ -216,20 +351,22 @@ export function pushPull(val: Float32Array, wt: Float32Array, w: number, h: numb
   }
   for (let li = levels.length - 2; li >= 0; li--) {
     const F = levels[li], C = levels[li + 1];
+    const Fv = F.v, Fa = F.a, Cv = C.v, Cw = C.w;
     for (let y = 0; y < F.h; y++) {
       const cy = Math.min(C.h - 1, Math.max(0, (y + 0.5) / 2 - 0.5));
       const y0 = Math.floor(cy), y1 = Math.min(C.h - 1, y0 + 1), fy = cy - y0;
       for (let x = 0; x < F.w; x++) {
-        const cx = Math.min(C.w - 1, Math.max(0, (x + 0.5) / 2 - 0.5));
-        const x0 = Math.floor(cx), x1 = Math.min(C.w - 1, x0 + 1), fx = cx - x0;
-        const j = y * F.w + x, a = F.a[j];
+        const j = y * F.w + x, a = Fa[j];
         if (a >= 1) continue;
+        const cx = Math.min(Cw - 1, Math.max(0, (x + 0.5) / 2 - 0.5));
+        const x0 = Math.floor(cx), x1 = Math.min(Cw - 1, x0 + 1), fx = cx - x0;
+        const q00 = 3 * (y0 * Cw + x0), q01 = 3 * (y0 * Cw + x1), q10 = 3 * (y1 * Cw + x0), q11 = 3 * (y1 * Cw + x1);
         for (let c = 0; c < 3; c++) {
-          const top = C.v[3 * (y0 * C.w + x0) + c] * (1 - fx) + C.v[3 * (y0 * C.w + x1) + c] * fx;
-          const bot = C.v[3 * (y1 * C.w + x0) + c] * (1 - fx) + C.v[3 * (y1 * C.w + x1) + c] * fx;
-          F.v[3 * j + c] = a * F.v[3 * j + c] + (1 - a) * (top * (1 - fy) + bot * fy);
+          const top = Cv[q00 + c] * (1 - fx) + Cv[q01 + c] * fx;
+          const bot = Cv[q10 + c] * (1 - fx) + Cv[q11 + c] * fx;
+          Fv[3 * j + c] = a * Fv[3 * j + c] + (1 - a) * (top * (1 - fy) + bot * fy);
         }
-        F.a[j] = 1;
+        Fa[j] = 1;
       }
     }
   }
@@ -263,14 +400,17 @@ export function colorCorrect(state: Uint8ClampedArray, gen: Uint8ClampedArray, m
   const wt = new Float32Array(n);
   for (let i = 0; i < n; i++) {
     if (!known[i] || toUnknown[i] > band) continue;
-    for (let c = 0; c < 3; c++) diff[3 * i + c] = S[3 * i + c] - G[3 * i + c];
+    const o = 3 * i;
+    diff[o] = S[o] - G[o]; diff[o + 1] = S[o + 1] - G[o + 1]; diff[o + 2] = S[o + 2] - G[o + 2];
     wt[i] = 1;
   }
   const field = pushPull(diff, wt, w, h);
   const out = new Uint8ClampedArray(gen.length);
   for (let i = 0; i < n; i++) {
     const p = 4 * i;
-    const f = m.geometry[i] ? Math.exp(-toKnown[i] / falloff) : 0;
+    // exp(-0 / falloff) is exactly 1: only pixels away from known texture need the exponential
+    const dk = toKnown[i];
+    const f = m.geometry[i] ? (dk === 0 ? 1 : Math.exp(-dk / falloff)) : 0;
     out[p] = gen[p] + field[3 * i] * f;
     out[p + 1] = gen[p + 1] + field[3 * i + 1] * f;
     out[p + 2] = gen[p + 2] + field[3 * i + 2] * f;

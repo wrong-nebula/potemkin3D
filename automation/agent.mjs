@@ -40,6 +40,7 @@ function writeSessionReportFiles(session, root = ROOT) {
 
 const MODEL_PRICES_1K = {
   'flux3-klein': 0.009,
+  'seedream-5.5': 0.04,
   h3: 0.023,
   'h3-fast': 0.046,
   fibo2: 0.04,
@@ -51,12 +52,17 @@ const MODEL_PRICES_1K = {
   'hunyuan3d-paint': 0,
 };
 
+function isStrictLocalProvider(provider, providerFallback) {
+  return provider === 'local' && providerFallback !== 'fal' && providerFallback !== 'openrouter';
+}
+
 function estimateCallPrice(modelKey, viewSize, provider, providerFallback, unitCallCostUsd) {
   if (typeof unitCallCostUsd === 'number') return unitCallCostUsd;
-  if (provider === 'local' && providerFallback !== 'fal') return 0;
+  if (isStrictLocalProvider(provider, providerFallback)) return 0;
   if (modelKey.startsWith('local-') || modelKey.startsWith('hunyuan3d')) return 0;
   const base = MODEL_PRICES_1K[modelKey] ?? 0.015;
   if (modelKey === 'flux3-klein') return viewSize <= 1024 ? 0.009 : viewSize <= 2048 ? 0.014 : 0.036;
+  if (modelKey === 'seedream-5.5') return viewSize <= 1024 ? 0.035 : 0.04;
   if (modelKey === 'h3') return viewSize <= 1024 ? 0.023 : viewSize <= 2048 ? 0.034 : 0.082;
   return viewSize > 1024 ? base * 1.4 : base;
 }
@@ -225,8 +231,10 @@ export const agentPlanInput = object({
   minMultiViewConsistency: z.number().min(0.1).max(1).default(0.86),
   firstModel: z.string().min(1).max(120).default('flux3-klein'),
   fillModel: z.string().min(1).max(120).default('flux3-klein'),
-  provider: z.enum(['fal', 'local', 'auto']).default('fal'),
-  providerFallback: z.enum(['none', 'fal', 'local']).default('none'),
+  provider: z.enum(['fal', 'openrouter', 'local', 'auto']).default('fal'),
+  providerFallback: z.enum(['none', 'fal', 'openrouter', 'local']).default('none'),
+  openrouterModel: z.string().min(1).max(200).optional(),
+  openrouterVisionModel: z.string().min(1).max(200).optional(),
   localBackend: z.enum(['auto', 'comfyui', 'diffusers', 'hunyuan3d', 'procedural']).default('auto'),
   localUrl: localUrl.optional(),
   check: z.boolean().default(true),
@@ -324,7 +332,7 @@ export function agentPlan(input, { root = ROOT } = {}) {
     estimateCallPrice(input.firstModel, input.viewSize, input.provider, input.providerFallback, input.unitCallCostUsd),
     estimateCallPrice(input.fillModel, input.viewSize, input.provider, input.providerFallback, input.unitCallCostUsd),
   );
-  const strictLocal = input.provider === 'local' && input.providerFallback !== 'fal';
+  const strictLocal = isStrictLocalProvider(input.provider, input.providerFallback);
   const retriesFactor = input.check && !strictLocal ? 1.25 : 1.0;
   const estimatedCostUsd = +(totalInitialViews * perView * retriesFactor).toFixed(4);
   if (estimatedCostUsd > input.budgetUsd + 1e-6) {
@@ -340,6 +348,8 @@ export function agentPlan(input, { root = ROOT } = {}) {
         providerFallback: input.providerFallback,
         localBackend: input.localBackend,
         ...(input.localUrl ? { localUrl: input.localUrl } : {}),
+        ...(input.openrouterModel ? { openrouterModel: input.openrouterModel } : {}),
+        ...(input.openrouterVisionModel ? { openrouterVisionModel: input.openrouterVisionModel } : {}),
       },
     },
     {
@@ -392,12 +402,14 @@ export function agentPlan(input, { root = ROOT } = {}) {
         firstModel: input.firstModel,
         fillModel: input.fillModel,
         check: input.check && !strictLocal,
-        checkPlanes: input.checkPlanes && !strictLocal,
+        checkPlanes: input.checkPlanes && !strictLocal && input.provider !== 'openrouter',
         nameParts: !strictLocal,
         provider: input.provider,
         providerFallback: input.providerFallback,
         localBackend: input.localBackend,
         ...(input.localUrl ? { localUrl: input.localUrl } : {}),
+        ...(input.openrouterModel ? { openrouterModel: input.openrouterModel } : {}),
+        ...(input.openrouterVisionModel ? { openrouterVisionModel: input.openrouterVisionModel } : {}),
         plan: {
           maxViews: input.initialViews,
           floors,
@@ -446,6 +458,8 @@ export function agentPlan(input, { root = ROOT } = {}) {
       providerFallback: input.providerFallback,
       localBackend: input.localBackend,
       ...(input.localUrl ? { localUrl: input.localUrl } : {}),
+      ...(input.openrouterModel ? { openrouterModel: input.openrouterModel } : {}),
+      ...(input.openrouterVisionModel ? { openrouterVisionModel: input.openrouterVisionModel } : {}),
     },
     models: {
       firstModel: input.firstModel,
@@ -571,7 +585,8 @@ export function agentApprove(input, { root = ROOT } = {}) {
 }
 
 function buildFinalizeSteps(session) {
-  const strictLocal = session.provider.provider === 'local' && session.provider.providerFallback !== 'fal';
+  const useIntrinsicPbr = isStrictLocalProvider(session.provider.provider, session.provider.providerFallback)
+    || (session.provider.provider === 'openrouter' && session.provider.providerFallback !== 'fal');
   return [
     { op: 'provider', options: session.provider },
     {
@@ -590,7 +605,7 @@ function buildFinalizeSteps(session) {
     },
     { op: 'loadRun', id: session.runId },
     ...(!session.uvRefined ? [{ op: 'uvRefine', options: { size: Math.min(1024, session.look.atlas), delight: 0.85, sharpen: 0.45 } }] : []),
-    ...(session.models.pbr ? [{ op: 'pbr', options: { size: Math.min(1024, session.look.atlas), mode: strictLocal ? 'intrinsic' : 'auto' } }] : []),
+    ...(session.models.pbr ? [{ op: 'pbr', options: { size: Math.min(1024, session.look.atlas), mode: useIntrinsicPbr ? 'intrinsic' : 'auto' } }] : []),
     { op: 'save', id: session.runId },
     { op: 'export', output: `${session.runId}.glb` },
     ...(session.models.pbr ? [{ op: 'exportPbr', output: `${session.runId}-pbr`, options: { format: 'both' } }] : []),
@@ -598,7 +613,7 @@ function buildFinalizeSteps(session) {
 }
 
 function buildRepairProposal(session, critique) {
-  const strictLocal = session.provider.provider === 'local' && session.provider.providerFallback !== 'fal';
+  const strictLocal = isStrictLocalProvider(session.provider.provider, session.provider.providerFallback);
   const perCall = estimateCallPrice(
     session.models.fillModel,
     session.look.viewSize,
@@ -656,6 +671,17 @@ function buildRepairProposal(session, critique) {
       estCalls += used;
       callHeadroom -= used;
       ops.push('topUp');
+    } else if (act.op === 'covisCleanup') {
+      if (callHeadroom <= 0) continue;
+      const maxViews = Math.max(1, Math.min(act.params?.maxViews ?? 2, callHeadroom));
+      steps.push({
+        op: 'covisCleanup',
+        saveAs: session.runId,
+        options: { ...act.params, maxViews, singleImageLock: true },
+      });
+      estCalls += maxViews;
+      callHeadroom -= maxViews;
+      ops.push('covisCleanup');
     } else if (act.op === 'repair') {
       if (callHeadroom <= 0) continue;
       const regions = act.params.regions.slice(0, callHeadroom);
@@ -827,8 +853,9 @@ export async function agentAct(input, { root = ROOT } = {}) {
       }, root);
     }
   } else {
-    const strictLocal = session.provider.provider === 'local' && session.provider.providerFallback !== 'fal';
-    if (input.finalizeOnPass && (strictLocal || !session.models.pbr)) {
+    const freePbr = isStrictLocalProvider(session.provider.provider, session.provider.providerFallback)
+      || (session.provider.provider === 'openrouter' && session.provider.providerFallback !== 'fal');
+    if (input.finalizeOnPass && (freePbr || !session.models.pbr)) {
       const finSteps = buildFinalizeSteps(session);
       const finStart = startJob('workflow', {
         steps: finSteps,

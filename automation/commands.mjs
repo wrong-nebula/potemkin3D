@@ -46,11 +46,14 @@ export const commands={
   doctor:command('Check Node, installed browser, local configuration and scene availability without model calls.',empty,async()=>{
     const {chromium}=await import('playwright');
     const executable=process.env.TROMPE_CHROME??chromium.executablePath();
-    const {loadEnv}=await import('vite'); const configured=!!(process.env.FAL_KEY||loadEnv('development',ROOT,'FAL_').FAL_KEY);
+    const {loadEnv}=await import('vite');
+    const configured=!!(process.env.FAL_KEY||loadEnv('development',ROOT,'FAL_').FAL_KEY);
+    const orEnv=loadEnv('development',ROOT,'OPENROUTER_');
+    const openRouterKeyConfigured=!!(process.env.OPENROUTER_API_KEY||orEnv.OPENROUTER_API_KEY||process.env.OPENROUTER_API_KEY_FILE||orEnv.OPENROUTER_API_KEY_FILE);
     const localModelUrl=process.env.LOCAL_MODEL_URL||loadEnv('development',ROOT,'LOCAL_').LOCAL_MODEL_URL||null;
     const browserInstalled=fs.existsSync(executable);
     return {node:process.versions.node,nodeSupported:(Number(process.versions.node.split('.')[0])>22 || (Number(process.versions.node.split('.')[0])===22 && Number(process.versions.node.split('.')[1])>=12)),
-      browserInstalled,browserSource:process.env.TROMPE_CHROME?'TROMPE_CHROME':'Playwright',falKeyConfigured:configured,localModelUrl,
+      browserInstalled,browserSource:process.env.TROMPE_CHROME?'TROMPE_CHROME':'Playwright',falKeyConfigured:configured,openRouterKeyConfigured,localModelUrl,
       scenes:['luxor/index.html','index.html'].every(p=>fs.existsSync(path.join(ROOT,'deploy/potemkin3d',p))),
       next:browserInstalled?'Use plan, screenshot, or job-start.':'Run npx playwright install chromium or set TROMPE_CHROME to an installed Chrome.'};
   }),

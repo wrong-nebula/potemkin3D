@@ -20,6 +20,7 @@ import { checkView, GRID } from './core/fidelity';
 import { frameUse, sampling, summarise, type RunMetrics, type ViewMetrics } from './core/metrics';
 import { loadSegmenter } from './providers/sam';
 import { maskImage } from './core/composite';
+import { profiling, resetTimings, timings } from './core/profile';
 import { Demo } from './demo';
 import type { FloorDetailSpec } from './core/floor-detail';
 import { MATERIAL_PRESETS, type MaterialAssignments } from './core/material-presets';
@@ -53,7 +54,17 @@ export function makeApi(session: Session) {
     session,
     /** Stable binary export for CLI/MCP adapters; does not trigger a browser download. */
     exportGlb: (opts?: import('./core/export').ExportOptions) => session.exportGlb(opts),
-    /** Configure or inspect the model provider router ('fal' | 'local' | 'auto'), optionally probing local endpoints. */
+    /**
+     * Per-stage wall-clock timings of the local pipeline (core/profile.ts). `enable` turns timing on or off; `reset`
+     * clears what was gathered after returning it. Returns `{ enabled, stages }`, stages slowest first.
+     */
+    timings(opts: { enable?: boolean; reset?: boolean } = {}) {
+      const stages = timings();
+      if (opts.reset) resetTimings();
+      const enabled = profiling(opts.enable);
+      return { enabled, stages };
+    },
+    /** Configure or inspect the model provider router ('fal' | 'openrouter' | 'local' | 'auto'), optionally probing local endpoints. */
     async provider(opts: ProviderOptions & { probe?: boolean } = {}) {
       const { probe, ...rest } = opts;
       const cfg = Object.keys(rest).length ? configureProvider(rest) : getProviderConfig();
@@ -114,9 +125,13 @@ export function makeApi(session: Session) {
       return session.viewer.floorDetailState;
     },
     demo: new Demo(session),
-    async load(url: string, opts: { lighting?: string; atlasSize?: number; viewSize?: number; name?: string; layout?: 'file' | 'seen' | 'near'; area?: number[]; pages?: number; unwrap?: 'auto' | 'always' | 'off'; cavity?: number; weights?: boolean; mode?: 'auto' | 'level' | 'object'; paths?: boolean } = {}) {
+    async load(url: string, opts: { lighting?: string; atlasSize?: number; viewSize?: number; name?: string; layout?: 'file' | 'seen' | 'near'; area?: number[]; pages?: number; unwrap?: 'auto' | 'always' | 'off'; cavity?: number; weights?: boolean; mode?: 'auto' | 'level' | 'object'; paths?: boolean; guide?: 'clay' | 'semantic-ao' } = {}) {
       const name = opts.name ?? url.split('/').pop()!.replace(/\.\w+$/, '');
-      return session.load(url, name, LIGHTING[opts.lighting ?? 'outdoor'], opts.atlasSize ?? 4096, opts.viewSize ?? 2048, opts.layout ?? 'file', opts.area, opts.pages ?? 1, opts.unwrap ?? 'auto', opts.cavity ?? 0, !!opts.weights, opts.mode ?? 'auto', !!opts.paths);
+      return session.load(url, name, LIGHTING[opts.lighting ?? 'outdoor'], opts.atlasSize ?? 4096, opts.viewSize ?? 2048, opts.layout ?? 'file', opts.area, opts.pages ?? 1, opts.unwrap ?? 'auto', opts.cavity ?? 0, !!opts.weights, opts.mode ?? 'auto', !!opts.paths, opts.guide ?? 'clay');
+    },
+    /** Switch unpainted guide rendering between plain `'clay'` and `'semantic-ao'` (optionally binding a custom baked guide texture). */
+    setGuide(mode: 'clay' | 'semantic-ao', opts?: { textureUrl?: string; applyAo?: boolean }) {
+      return session.setGuide(mode, opts);
     },
     /** Bake a walkable nav-graph and simulate bot walks + gaze rays to rank triangles by player exposure (core/player-paths.ts). */
     paths() {
@@ -142,9 +157,9 @@ export function makeApi(session: Session) {
     plan(opts: Partial<PlanOptions> = {}) {
       const p = session.makePlan(opts);
       return { views: p.views.length, points: p.points.length, waves: p.waves.map((w) => w.length),
-        mode: p.mode ?? session.level?.mode ?? 'level',
+        mode: p.mode ?? session.level?.mode ?? 'level', ...(p.heroSheet ? { heroSheet: true } : {}),
         predicted: p.predicted[p.predicted.length - 1], sharpness: p.sharpness, texture: p.texture,
-        ...(p.budget ? { budget: p.budget } : {}), stats: { ...planStats },
+        ...(p.budget ? { budget: p.budget } : {}), ...(p.avm ? { avm: p.avm } : {}), stats: { ...planStats },
         pitch: p.views.map((v) => Math.round(THREE.MathUtils.radToDeg(v.pitch))), fov: p.views.map((v) => v.fov),
         // where the cameras stand (eye positions, to 0.1 m): shows at a glance whether a mezzanine or a yard was reached
         spots: p.points.map((q) => q.toArray().map((x) => Math.round(x * 10) / 10)) };
@@ -153,7 +168,7 @@ export function makeApi(session: Session) {
     async run(opts: Partial<PipelineOptions>, falKey?: string, saveAs?: string) {
       configureFal(falKey);
       const record = await session.run(opts, forward, saveAs);
-      return { views: record.views.length, cost: record.cost, seconds: record.seconds, coverage: record.views.at(-1)?.coverage ?? 0 };
+      return { views: record.views.length, cost: record.cost, seconds: record.seconds, coverage: record.views.at(-1)?.coverage ?? 0, ...(record.covisCleanup ? { covisCleanup: record.covisCleanup } : {}) };
     },
     /** Continue a loaded run where its texture is still missing or poor. */
     async topUp(opts: Partial<PipelineOptions>, falKey?: string, saveAs?: string) {
@@ -211,6 +226,15 @@ export function makeApi(session: Session) {
     sdsPolish(opts: Parameters<Session['sdsPolish']>[0] = {}) {
       return session.sdsPolish(opts);
     },
+    /** AVM Pose-Ranked Co-Visibility Cleanup Pass: picks 1–2 extra views targeting largest unpainted/grazing surfaces (core/avm.ts). */
+    async covisCleanup(opts: Parameters<Session['covisCleanup']>[0] = {}, falKey?: string, saveAs?: string) {
+      configureFal(falKey);
+      return session.covisCleanup(opts, (message) => emit({ type: 'check', message }), saveAs);
+    },
+    /** Layer 3 Misprojection Healer: detects per-(view, part) consensus outliers & replays cleanly with silhouette/ceiling guards (core/decision-gate.ts). No model call. */
+    heal(opts: Parameters<Session['heal']>[0] = {}) {
+      return session.heal(opts);
+    },
     /** The finishing fill: what no view painted takes its part's colours (core/finish.ts). No model call. */
     finish() {
       return session.finish();
@@ -229,10 +253,11 @@ export function makeApi(session: Session) {
     async pbr(opts: Partial<PbrOptions> = {}, falKey?: string) {
       configureFal(falKey);
       const m = await session.makePbr(opts, (done, total) => emit({ type: 'pbr', done, total }));
-      let metalSum = 0, metalPx = 0, count = 0;
+      let roughSum = 0, metalSum = 0, metalPx = 0, count = 0;
       for (let i = 0; i < m.orm.length; i += 4) {
         if (!m.orm[i + 3]) continue;
         count++;
+        roughSum += m.orm[i + 1] / 255;
         const v = m.orm[i + 2] / 255;
         metalSum += v;
         if (v >= 0.35) metalPx++;
@@ -243,8 +268,10 @@ export function makeApi(session: Session) {
         tiles: m.tiles,
         cost: m.cost,
         seconds: m.seconds,
+        meanRoughness: count ? +(roughSum / count).toFixed(4) : 0,
         meanMetalness: count ? +(metalSum / count).toFixed(4) : 0,
         metallicShare: count ? +(metalPx / count).toFixed(4) : 0,
+        ...(m.toksvig?.applied ? { toksvigLift: m.toksvig.meanRoughnessDelta } : {}),
       };
     },
     /** Export aligned PBR maps as packed glTF ORM and/or separate linear PNG data URLs. */

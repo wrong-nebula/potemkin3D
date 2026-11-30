@@ -79,14 +79,18 @@ export function describeView(c: ViewClasses, labels: string[], size: number, are
   const sx = new Float64Array(labels.length);
   const sy = new Float64Array(labels.length);
   let total = 0, roofs = 0, floors = 0;
-  for (let i = 0; i < c.label.length; i++) {
-    const k = c.label[i];
+  // per label: do its up-facing pixels go to the shell-floor entry (a shell not already named as something walked on)
+  const toFloor = new Uint8Array(labels.length);
+  if (floorOf >= 0) for (let k = 0; k < labels.length; k++) toFloor[k] = shells![k] && !WALKED_ON.test(labels[k]) ? 1 : 0;
+  const L = labels.length, label = c.label, roof = c.roof, floor = c.floor;
+  for (let i = 0; i < label.length; i++) {
+    const k = label[i];
     if (k < 0 || (area && !area[i])) continue;
     total++;
-    roofs += c.roof[i];
-    floors += c.floor[i];
-    if (k < labels.length) {
-      const to = floorOf >= 0 && shells![k] && c.floor[i] && !WALKED_ON.test(labels[k]) ? floorOf : k;
+    roofs += roof[i];
+    floors += floor[i];
+    if (k < L) {
+      const to = toFloor[k] && floor[i] ? floorOf : k;
       count[to]++;
       sx[to] += (i % size) / size;
       sy[to] += Math.floor(i / size) / size;

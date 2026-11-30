@@ -8,6 +8,7 @@ import { forEachTriangle, type Level } from './scene';
 import { looksLikeRoof, ROOF_MIN_NY, roofLabels } from './semantics';
 import { cellWeights } from './surface-weights';
 import { adaptiveGroundViews, budgetAdvice, combinedPlanWeights, selectFisherViews, type BudgetAdvice } from './adaptive-plan';
+import { autoregressiveBridgeMultiplier, bridgeWeakAutoregressiveLinks, orderAutoregressiveViews, type AutoregressiveChainStats } from './avm';
 import { planObject } from './object-plan';
 import type { ViewRenderer, ViewSpec } from './views';
 import { lookAt, makeCamera } from './views';
@@ -67,6 +68,24 @@ export interface PlanOptions {
   mode?: 'auto' | 'level' | 'object';
   /** In object mode: part names (or substrings) that receive dedicated close-up probes (e.g. ['barrel', 'face', 'wheel']). */
   focusParts?: string[];
+  /**
+   * AVM-style autoregressive prefill -> next-view propagation (`core/avm.ts`): paints a high-centrality hero view
+   * (`v0`) solo, projects it onto the 3D mesh, and schedules subsequent views/rings in pose- and overlap-continuous
+   * order with single-image pixel lock (`image_urls.length === 1`).
+   */
+  autoregressive?: boolean;
+  /**
+   * Max extra views for the AVM pose-ranked co-visibility cleanup pass (`core/avm.ts`), targeting the largest
+   * remaining unpainted or grazing-angle surfaces (under stair landings, recessed reveals) without blindly adding
+   * fixed cameras (`0` = off; typical `1`–`2`).
+   */
+  covisCleanup?: number;
+  /**
+   * Synchronized 2×2 four-corner hero turnaround Wave 0 in `--mode object` (`core/hero-sheet.ts`): paints all four
+   * full-silhouette 3/4 angles in ONE single model call before close-up focus probes run, locking 360° palette and
+   * weathering consistency while cutting autoregressive wave depth.
+   */
+  heroSheet?: boolean;
 }
 
 export const DEFAULT_PLAN: PlanOptions = {
@@ -93,8 +112,12 @@ export interface Plan {
   texture?: { seen: number };
   /** Spend & bottleneck report from adaptive / Fisher planning (core/adaptive-plan.ts). */
   budget?: BudgetAdvice;
+  /** Autoregressive 3D reprojection chain statistics when `autoregressive` ordering is enabled (`core/avm.ts`). */
+  avm?: AutoregressiveChainStats;
   /** Which planner mode produced the views ('level' by default, 'object' for discrete assets). */
   mode?: 'level' | 'object';
+  /** True when Wave 0 (`waves[0] = [0, 1, 2, 3]`) is a synchronized 2×2 four-corner hero turnaround sheet (`core/hero-sheet.ts`). */
+  heroSheet?: boolean;
 }
 
 /** The texture cells a camera sees with the best quality per cell, and (when asked for) what its frame holds. */
@@ -576,7 +599,7 @@ export interface Sharp {
  * is already there, times its chance of being painted faithfully.
  */
 export function selectViews(lists: CellList[], o: PlanOptions, aerial: boolean[] = [], existing?: Float32Array,
-  skip?: Uint8Array, sharp?: Sharp, weights?: ArrayLike<number>) {
+  skip?: Uint8Array, sharp?: Sharp, weights?: ArrayLike<number>, specs?: ViewSpec[]) {
   const G2 = o.grid * o.grid;
   const qBest = new Float32Array(G2);
   for (const l of lists) for (let i = 0; i < l.cells.length; i++) qBest[l.cells[i]] = Math.max(qBest[l.cells[i]], l.q[i]);
@@ -635,86 +658,148 @@ export function selectViews(lists: CellList[], o: PlanOptions, aerial: boolean[]
     return aerial[k] ? g * 0.5 : g;   // prefer what players see; aerial views pick up the rest
   };
   const base = covered.slice();     // what the existing texture already covers (top-up runs)
-  // Lazy greedy: gains only shrink as coverage grows.
-  const heap = lists.map((_, k) => ({ k, g: gain(k) })).sort((a, b) => b.g - a.g);
   const chosen: number[] = [];
-  while (chosen.length < o.maxViews && heap.length && have / reachable < o.targetCoverage) {
-    const top = heap.shift()!;
-    top.g = gain(top.k);
-    if (heap.length && top.g < heap[0].g) {
-      let lo = 0, hi = heap.length;
-      while (lo < hi) { const mid = (lo + hi) >> 1; if (heap[mid].g > top.g) lo = mid + 1; else hi = mid; }
-      heap.splice(lo, 0, top);
-      continue;
-    }
-    if (top.g < Math.max(8, reachable * 0.002)) break;
-    chosen.push(top.k);
-    const l = lists[top.k];
-    if (sharp) {
-      for (let i = 0; i < l.cells.length; i++) {
-        const c = l.cells[i], u = detail(top.k, i);
-        if (qBest[c] > 0 && u > haveU![c]) { have += (u - haveU![c]) * (cellW ? cellW[c] : 1); haveU![c] = u; }
+  if (o.autoregressive && specs && specs.length >= lists.length) {
+    // Co-visibility-aware greedy selection: after hero selection, gently reward candidates that share a healthy
+    // 20–45% 3D-reprojection bridge with already-selected views so the autoregressive chain has zero weak links.
+    const used = new Uint8Array(lists.length);
+    const seenAny = new Uint8Array(G2);
+    if (existing) for (let c = 0; c < G2; c++) if (existing[c] > 0) seenAny[c] = 1;
+    while (chosen.length < o.maxViews && have / reachable < o.targetCoverage) {
+      let bestK = -1, bestScore = 0, bestRaw = 0;
+      for (let k = 0; k < lists.length; k++) {
+        if (used[k]) continue;
+        const raw = gain(k);
+        if (raw <= 0) continue;
+        let mult = 1;
+        if (chosen.length > 0 && !aerial[k]) {
+          const cells = lists[k].cells;
+          let ov = 0;
+          for (let i = 0; i < cells.length; i++) if (seenAny[cells[i]]) ov++;
+          mult = autoregressiveBridgeMultiplier(cells.length ? ov / cells.length : 0);
+        }
+        const sc = raw * mult;
+        if (sc > bestScore) { bestScore = sc; bestK = k; bestRaw = raw; }
       }
-    } else {
-      for (let i = 0; i < l.cells.length; i++) {
-        const c = l.cells[i];
-        if (good(l, i) && !covered[c]) { covered[c] = 1; have += cellW ? cellW[c] : 1; }
+      if (bestK < 0 || bestRaw < Math.max(8, reachable * 0.002)) break;
+      used[bestK] = 1;
+      chosen.push(bestK);
+      const l = lists[bestK];
+      for (let i = 0; i < l.cells.length; i++) seenAny[l.cells[i]] = 1;
+      if (sharp) {
+        for (let i = 0; i < l.cells.length; i++) {
+          const c = l.cells[i], u = detail(bestK, i);
+          if (qBest[c] > 0 && u > haveU![c]) { have += (u - haveU![c]) * (cellW ? cellW[c] : 1); haveU![c] = u; }
+        }
+      } else {
+        for (let i = 0; i < l.cells.length; i++) {
+          const c = l.cells[i];
+          if (good(l, i) && !covered[c]) { covered[c] = 1; have += cellW ? cellW[c] : 1; }
+        }
+      }
+    }
+  } else {
+    // Lazy greedy: gains only shrink as coverage grows.
+    const heap = lists.map((_, k) => ({ k, g: gain(k) })).sort((a, b) => b.g - a.g);
+    while (chosen.length < o.maxViews && heap.length && have / reachable < o.targetCoverage) {
+      const top = heap.shift()!;
+      top.g = gain(top.k);
+      if (heap.length && top.g < heap[0].g) {
+        let lo = 0, hi = heap.length;
+        while (lo < hi) { const mid = (lo + hi) >> 1; if (heap[mid].g > top.g) lo = mid + 1; else hi = mid; }
+        heap.splice(lo, 0, top);
+        continue;
+      }
+      if (top.g < Math.max(8, reachable * 0.002)) break;
+      chosen.push(top.k);
+      const l = lists[top.k];
+      if (sharp) {
+        for (let i = 0; i < l.cells.length; i++) {
+          const c = l.cells[i], u = detail(top.k, i);
+          if (qBest[c] > 0 && u > haveU![c]) { have += (u - haveU![c]) * (cellW ? cellW[c] : 1); haveU![c] = u; }
+        }
+      } else {
+        for (let i = 0; i < l.cells.length; i++) {
+          const c = l.cells[i];
+          if (good(l, i) && !covered[c]) { covered[c] = 1; have += cellW ? cellW[c] : 1; }
+        }
       }
     }
   }
-  if (!chosen.length) return { order: [] as number[], waves: [] as number[][], qBest, reachable, predicted: [] as number[] };
-  // Order: start from the biggest view, then always take the one overlapping the painted area most.
-  const painted = new Uint8Array(G2);
-  if (existing) for (let c = 0; c < G2; c++) if (existing[c] > 0) painted[c] = 1;
-  const overlap = (k: number) => { let n = 0; for (const c of lists[k].cells) if (painted[c]) n++; return n; };
-  const paint = (k: number) => { for (const c of lists[k].cells) painted[c] = 1; };
-  const ground = chosen.filter((k) => !aerial[k]);
-  const air = chosen.filter((k) => aerial[k]);
-  const order: number[] = [ground[0] ?? air[0]];
-  paint(order[0]);
-  const rest = new Set((ground.length ? ground : air).slice(1));
-  while (rest.size) {
-    let best = -1, bestScore = -1;
-    for (const k of rest) {
-      const ov = overlap(k) / Math.max(1, lists[k].cells.length);
-      const score = ov > 0.08 ? 1 + ov * 0.1 + (1 - chosen.indexOf(k) / chosen.length) : ov;
-      if (score > bestScore) { bestScore = score; best = k; }
+  if (!chosen.length) return { order: [] as number[], waves: [] as number[][], qBest, reachable, predicted: [] as number[], avm: undefined as AutoregressiveChainStats | undefined };
+  let order: number[];
+  let waves: number[][];
+  let avm: AutoregressiveChainStats | undefined;
+
+  if (o.autoregressive && specs && specs.length >= lists.length) {
+    const bridged = bridgeWeakAutoregressiveLinks(lists, specs, chosen, {
+      grid: o.grid,
+      aerial,
+      existing,
+    });
+    const ar = orderAutoregressiveViews(lists, specs, bridged.chosen, {
+      grid: o.grid,
+      aerial,
+      existing,
+      maxParallel: o.maxParallel,
+    });
+    order = ar.order;
+    waves = ar.waves;
+    avm = { ...ar.stats, bridgeSwaps: bridged.swaps };
+  } else {
+    // Order: start from the biggest view, then always take the one overlapping the painted area most.
+    const painted = new Uint8Array(G2);
+    if (existing) for (let c = 0; c < G2; c++) if (existing[c] > 0) painted[c] = 1;
+    const overlap = (k: number) => { let n = 0; for (const c of lists[k].cells) if (painted[c]) n++; return n; };
+    const paint = (k: number) => { for (const c of lists[k].cells) painted[c] = 1; };
+    const ground = chosen.filter((k) => !aerial[k]);
+    const air = chosen.filter((k) => aerial[k]);
+    order = [ground[0] ?? air[0]];
+    paint(order[0]);
+    const rest = new Set((ground.length ? ground : air).slice(1));
+    while (rest.size) {
+      let best = -1, bestScore = -1;
+      for (const k of rest) {
+        const ov = overlap(k) / Math.max(1, lists[k].cells.length);
+        const score = ov > 0.08 ? 1 + ov * 0.1 + (1 - chosen.indexOf(k) / chosen.length) : ov;
+        if (score > bestScore) { bestScore = score; best = k; }
+      }
+      order.push(best);
+      paint(best);
+      rest.delete(best);
     }
-    order.push(best);
-    paint(best);
-    rest.delete(best);
-  }
-  if (ground.length) for (const k of air) order.push(k);   // aerial views paint last, one at a time
-  // Waves: views in a wave must not overlap each other, and (after the first) must touch painted texture.
-  const waves: number[][] = [];
-  const done = new Uint8Array(G2);
-  if (existing) for (let c = 0; c < G2; c++) if (existing[c] > 0) done[c] = 1;
-  const pending = order.map((_, i) => i);
-  while (pending.length) {
-    if (aerial[order[pending[0]]]) {
-      const vi = pending.shift()!;
-      waves.push([vi]);
-      for (const c of lists[order[vi]].cells) done[c] = 1;
-      continue;
+    if (ground.length) for (const k of air) order.push(k);   // aerial views paint last, one at a time
+    // Waves: views in a wave must not overlap each other, and (after the first) must touch painted texture.
+    waves = [];
+    const done = new Uint8Array(G2);
+    if (existing) for (let c = 0; c < G2; c++) if (existing[c] > 0) done[c] = 1;
+    const pending = order.map((_, i) => i);
+    while (pending.length) {
+      if (aerial[order[pending[0]]]) {
+        const vi = pending.shift()!;
+        waves.push([vi]);
+        for (const c of lists[order[vi]].cells) done[c] = 1;
+        continue;
+      }
+      const wave: number[] = [];
+      const inWave = new Uint8Array(G2);
+      for (let p = 0; p < pending.length && wave.length < o.maxParallel; p++) {
+        const vi = pending[p];
+        if (aerial[order[vi]]) break;
+        const l = lists[order[vi]];
+        let touchesDone = 0, clash = 0;
+        for (const c of l.cells) { if (done[c]) touchesDone++; if (inWave[c]) clash++; }
+        const first = waves.length === 0 && wave.length === 0;
+        if (!first && waves.length === 0 && !existing) break;          // the very first view paints alone
+        if (!first && touchesDone < 0.05 * l.cells.length && wave.length) continue;
+        if (clash > 0.02 * l.cells.length) continue;
+        wave.push(vi);
+        for (const c of l.cells) inWave[c] = 1;
+      }
+      if (!wave.length) wave.push(pending[0]);
+      for (const vi of wave) { pending.splice(pending.indexOf(vi), 1); for (const c of lists[order[vi]].cells) done[c] = 1; }
+      waves.push(wave);
     }
-    const wave: number[] = [];
-    const inWave = new Uint8Array(G2);
-    for (let p = 0; p < pending.length && wave.length < o.maxParallel; p++) {
-      const vi = pending[p];
-      if (aerial[order[vi]]) break;
-      const l = lists[order[vi]];
-      let touchesDone = 0, clash = 0;
-      for (const c of l.cells) { if (done[c]) touchesDone++; if (inWave[c]) clash++; }
-      const first = waves.length === 0 && wave.length === 0;
-      if (!first && waves.length === 0 && !existing) break;          // the very first view paints alone
-      if (!first && touchesDone < 0.05 * l.cells.length && wave.length) continue;
-      if (clash > 0.02 * l.cells.length) continue;
-      wave.push(vi);
-      for (const c of l.cells) inWave[c] = 1;
-    }
-    if (!wave.length) wave.push(pending[0]);
-    for (const vi of wave) { pending.splice(pending.indexOf(vi), 1); for (const c of lists[order[vi]].cells) done[c] = 1; }
-    waves.push(wave);
   }
   // Predicted coverage curve in paint order.
   const cov = base.slice();
@@ -725,7 +810,7 @@ export function selectViews(lists: CellList[], o: PlanOptions, aerial: boolean[]
     for (let i = 0; i < l.cells.length; i++) if (!cov[l.cells[i]] && good(l, i)) { cov[l.cells[i]] = 1; n++; }
     return n / reachable;
   });
-  return { order, waves, qBest, reachable, predicted };
+  return { order, waves, qBest, reachable, predicted, avm };
 }
 
 export function plan(gpu: Gpu, level: Level, views: ViewRenderer, opts: Partial<PlanOptions> = {}, existing?: Float32Array,
@@ -780,7 +865,7 @@ export function plan(gpu: Gpu, level: Level, views: ViewRenderer, opts: Partial<
 
   let ground: ViewSpec[];
   let groundLists: CellList[];
-  let sel: { order: number[]; waves: number[][]; qBest: Float32Array; reachable: number; predicted: number[] };
+  let sel: { order: number[]; waves: number[][]; qBest: Float32Array; reachable: number; predicted: number[]; avm?: AutoregressiveChainStats };
   let fisherMeta: { marginalShares: number[]; weightedCoverage: number; rounds: number } | undefined;
 
   if (byAdaptive) {
@@ -815,7 +900,7 @@ export function plan(gpu: Gpu, level: Level, views: ViewRenderer, opts: Partial<
           // nothing is painted when the plan is made, so each view is judged as if it had no context
           paint: ground.map((v, k) => paintability({ pitch: v.pitch, ...groundLists[k].shape!, context: 0 })) };
       }
-      sel = selectViews(groundLists, o, [], existing, passCells, sharp, weights);
+      sel = selectViews(groundLists, o, [], existing, passCells, sharp, weights, ground);
     }
   }
   const roofSel = roofCands.length
@@ -895,5 +980,5 @@ export function plan(gpu: Gpu, level: Level, views: ViewRenderer, opts: Partial<
   planStats.roofViews = roofSel?.order.length ?? 0;
   planStats.aerialViews = airSel?.order.length ?? 0;
   return { points, views: picked.map((p, i) => ({ ...p.spec, id: i })), waves, viewCells: picked.map((p) => p.cells), qBest: qAll,
-    grid: o.grid, reachableCells: reachable, predicted, sharpness, texture, ...(budget ? { budget } : {}) };
+    grid: o.grid, reachableCells: reachable, predicted, sharpness, texture, ...(budget ? { budget } : {}), ...(sel.avm ? { avm: sel.avm } : {}) };
 }

@@ -39,12 +39,14 @@ import { MATERIAL_PRESETS, isMaterialPreset, suggestMaterialPreset, type Materia
 import { pbrQuote } from '../core/pbr';
 import { DEFAULT_PIPELINE, quote, type PipelineEvent, type PipelineOptions } from '../core/pipeline';
 import { configureFal } from '../providers/fal';
+import { configureOpenRouter } from '../providers/openrouter';
 import { MODELS } from '../providers/models';
 import { configureProvider, type LocalBackend, type ProviderKind } from '../providers/router';
 import { LIGHTING, type Session } from '../session';
 import { buildCriticMarkdown, buildMonitorMarkdown, mountWordsView, renderStandaloneStudioReport } from './words';
 import hangar from '../../samples/hangar.look.json';
 import luxor from '../../samples/luxor.look.json';
+import riad from '../../samples/riad.look.json';
 import tatooine from '../../samples/tatooine.look.json';
 
 export interface Sample {
@@ -70,6 +72,16 @@ export interface StudioMounts {
 export const SAMPLES: Sample[] = [
   { name: 'Village', url: '/samples/village.glb', lighting: 'overcast', style: DEFAULT_PIPELINE.style },
   { name: 'Courtyard', url: '/samples/courtyard.glb', lighting: 'overcast', style: DEFAULT_PIPELINE.style },
+  {
+    name: 'Riad · Moroccan Courtyard',
+    url: `/${riad.level}`,
+    lighting: 'overcast',
+    style: riad.style,
+    roofStyle: riad.roofStyle,
+    floorStyle: riad.floorStyle,
+    area: riad.area,
+    look: { wording: riad.wording as PipelineOptions['wording'], setting: riad.setting },
+  },
   {
     name: 'Hall',
     url: '/samples/hall.glb',
@@ -866,6 +878,7 @@ export function mountUi(session: Session, mounts: StudioMounts, api?: StudioApi)
   const viewResSel = makeSelect(
     'View resolution',
     [
+      { value: '4096', label: '4K' },
       { value: '2048', label: '2K' },
       { value: '1024', label: '1K' },
     ],
@@ -884,6 +897,7 @@ export function mountUi(session: Session, mounts: StudioMounts, api?: StudioApi)
   );
 
   const adaptiveChk = makeCheckbox('Adaptive Fisher probes', false);
+  const autoregressiveChk = makeCheckbox('Autoregressive 3D chain', true);
   const weightsChk = makeCheckbox('Weight UVs by gaze & AO', true, () => onSampleChanged());
   const aerialChk = makeCheckbox('Aerial roof cameras', true);
   const floorChk = makeCheckbox('Overhead floor pass', true);
@@ -895,6 +909,7 @@ export function mountUi(session: Session, mounts: StudioMounts, api?: StudioApi)
     'Inference provider',
     [
       { value: 'fal', label: 'Cloud · fal.ai' },
+      { value: 'openrouter', label: 'Cloud · OpenRouter' },
       { value: 'local', label: 'Local · $0' },
       { value: 'auto', label: 'Auto · Local + fallback' },
     ],
@@ -917,32 +932,46 @@ export function mountUi(session: Session, mounts: StudioMounts, api?: StudioApi)
     () => syncProvider(),
   );
   const localUrlInput = makeInput('Loopback endpoint', 'http://127.0.0.1:8188', localStorage.getItem('trompe.localUrl') ?? '', () => syncProvider());
+  const openrouterModelInput = makeInput('OpenRouter model override', 'Uses selected model slug when blank', localStorage.getItem('trompe.openrouterModel') ?? '', () => syncProvider());
   const modelChoices = Object.values(MODELS).map((m) => ({ value: m.key, label: `${m.label} · $${m.price}` }));
   const firstModelSel = makeSelect('First-view model', modelChoices, DEFAULT_PIPELINE.firstModel);
   const fillModelSel = makeSelect('Fill-view model', modelChoices, DEFAULT_PIPELINE.fillModel);
-  const apiKeyInput = makePassword('Cloud API key', 'Uses server FAL_KEY when blank', localStorage.getItem('trompe.falKey') ?? '');
+  const apiKeyInput = makePassword('Cloud API key (fal)', 'Uses server FAL_KEY when blank', localStorage.getItem('trompe.falKey') ?? '');
+  const openrouterKeyInput = makePassword('OpenRouter API key', 'Uses server OPENROUTER_API_KEY when blank', localStorage.getItem('trompe.openrouterKey') ?? '');
 
   const syncProvider = () => {
     const prov = providerSel.value as ProviderKind;
-    const isFal = prov === 'fal';
+    const isCloudOnly = prov === 'fal' || prov === 'openrouter';
+    const isOpenRouter = prov === 'openrouter';
     const isLocal = prov === 'local';
-    localBackendSel.wrap.hidden = isFal;
-    localUrlInput.wrap.hidden = isFal || localBackendSel.value === 'procedural';
+    localBackendSel.wrap.hidden = isCloudOnly;
+    localUrlInput.wrap.hidden = isCloudOnly || localBackendSel.value === 'procedural';
+    openrouterModelInput.wrap.hidden = !isOpenRouter;
     firstModelSel.wrap.hidden = isLocal;
     fillModelSel.wrap.hidden = isLocal;
-    apiKeyInput.wrap.hidden = isLocal;
-    for (const w of [localBackendSel.wrap, localUrlInput.wrap, firstModelSel.wrap, fillModelSel.wrap, apiKeyInput.wrap]) {
+    apiKeyInput.wrap.hidden = isLocal || isOpenRouter;
+    openrouterKeyInput.wrap.hidden = !isOpenRouter;
+    for (const w of [localBackendSel.wrap, localUrlInput.wrap, openrouterModelInput.wrap, firstModelSel.wrap, fillModelSel.wrap, apiKeyInput.wrap, openrouterKeyInput.wrap]) {
       if (w.hidden) w.setAttribute('data-agent-hidden', '');
       else w.removeAttribute('data-agent-hidden');
     }
     const urlVal = localUrlInput.value.trim();
     if (urlVal) localStorage.setItem('trompe.localUrl', urlVal);
     else localStorage.removeItem('trompe.localUrl');
+    const orModelVal = openrouterModelInput.value.trim();
+    if (orModelVal) localStorage.setItem('trompe.openrouterModel', orModelVal);
+    else localStorage.removeItem('trompe.openrouterModel');
+    const orKeyVal = openrouterKeyInput.value.trim();
+    if (orKeyVal) localStorage.setItem('trompe.openrouterKey', orKeyVal);
+    else localStorage.removeItem('trompe.openrouterKey');
+    configureOpenRouter(orKeyVal || undefined);
     return configureProvider({
       provider: prov,
       providerFallback: prov === 'auto' ? 'fal' : 'none',
       localBackend: localBackendSel.value as LocalBackend,
       localUrl: urlVal || undefined,
+      openrouterModel: orModelVal || undefined,
+      openrouterKey: orKeyVal || undefined,
     });
   };
   syncProvider();
@@ -970,6 +999,10 @@ export function mountUi(session: Session, mounts: StudioMounts, api?: StudioApi)
   const uvRefineBtn = makeButton('Refine UVs', () => runUvRefine());
   const gaussianCheckBtn = makeButton('3DGS check', () => runGaussianCheck());
   const sdsPolishBtn = makeButton('SDS polish', () => runSdsPolish());
+  const covisCleanupBtn = makeButton('Co-vis cleanup', () => runCovisCleanup(), {
+    confirm: 'Paints 1–2 pose-ranked views over largest remaining unpainted or grazing surfaces',
+  });
+  const healBtn = makeButton('Heal misprojections', () => runHeal());
   const reportExportBtn = makeButton('Export report', () => runExportReport(), { className: 'full-btn' });
   const criticStreamEl = el('div', { class: 'words-stream critic-words' });
   criticStreamEl.hidden = true;
@@ -1099,6 +1132,7 @@ export function mountUi(session: Session, mounts: StudioMounts, api?: StudioApi)
         'div',
         { class: 'check-list' },
         adaptiveChk.wrap,
+        autoregressiveChk.wrap,
         weightsChk.wrap,
         aerialChk.wrap,
         floorChk.wrap,
@@ -1110,9 +1144,11 @@ export function mountUi(session: Session, mounts: StudioMounts, api?: StudioApi)
       providerSel.wrap,
       localBackendSel.wrap,
       localUrlInput.wrap,
+      openrouterModelInput.wrap,
       firstModelSel.wrap,
       fillModelSel.wrap,
       apiKeyInput.wrap,
+      openrouterKeyInput.wrap,
     ),
     el(
       'ui-tabs-panel',
@@ -1126,6 +1162,7 @@ export function mountUi(session: Session, mounts: StudioMounts, api?: StudioApi)
       el('div', { class: 'divider' }),
       el('div', { class: 'row' }, consolidateBtn.root, uvRefineBtn.root),
       el('div', { class: 'row' }, gaussianCheckBtn.root, sdsPolishBtn.root),
+      el('div', { class: 'row' }, covisCleanupBtn.root, healBtn.root),
       reportExportBtn.root,
       criticFeedback.el,
     ),
@@ -1242,6 +1279,8 @@ export function mountUi(session: Session, mounts: StudioMounts, api?: StudioApi)
     uvRefineBtn.setDisabled(!hasRun || isRunning);
     gaussianCheckBtn.setDisabled(!hasRun || isRunning);
     sdsPolishBtn.setDisabled(!hasRun || isRunning);
+    covisCleanupBtn.setDisabled(!hasRun || isRunning);
+    healBtn.setDisabled(!hasRun || isRunning);
     criticEmpty.hidden = hasRun;
   };
 
@@ -1339,6 +1378,7 @@ export function mountUi(session: Session, mounts: StudioMounts, api?: StudioApi)
     if (!session.level?.shapes) return;
     apiKeyInput.value ? localStorage.setItem('trompe.falKey', apiKeyInput.value) : localStorage.removeItem('trompe.falKey');
     configureFal(apiKeyInput.value || undefined);
+    syncProvider();
     namesBtn.setDisabled(true);
     runBtn.setDisabled(true);
     try {
@@ -1360,7 +1400,7 @@ export function mountUi(session: Session, mounts: StudioMounts, api?: StudioApi)
   const syncPbr = () => {
     const e = session.engine;
     const have = !!e?.pbr;
-    const intrinsicFree = pbrModeSel.value === 'intrinsic' || (pbrModeSel.value === 'auto' && providerSel.value === 'local');
+    const intrinsicFree = pbrModeSel.value === 'intrinsic' || (pbrModeSel.value === 'auto' && (providerSel.value === 'local' || providerSel.value === 'openrouter'));
     const pbrCostNote = !e ? '' : intrinsicFree ? ' PBR: $0 local.' : ` PBR: ≤${money(pbrQuote(e.atlas.size).cost)}.`;
 
     const labels = session.level?.labels.filter(Boolean) ?? [];
@@ -1437,7 +1477,7 @@ export function mountUi(session: Session, mounts: StudioMounts, api?: StudioApi)
     configureFal(apiKeyInput.value || undefined);
     const provCfg = syncProvider();
     const chosenMode = pbrModeSel.value as 'auto' | 'intrinsic' | 'patina';
-    const effectiveMode = chosenMode === 'auto' && provCfg.provider === 'local' ? 'intrinsic' : chosenMode;
+    const effectiveMode = chosenMode === 'auto' && (provCfg.provider === 'local' || provCfg.provider === 'openrouter') ? 'intrinsic' : chosenMode;
     pbrBtn.setDisabled(true);
     runBtn.setDisabled(true);
     matFeedback.show('Building height, roughness, metallic and normal maps…', 'info');
@@ -1568,17 +1608,21 @@ export function mountUi(session: Session, mounts: StudioMounts, api?: StudioApi)
               floorStyle: floorInput.value,
               firstModel: firstModelSel.value,
               fillModel: fillModelSel.value,
-              check: samChk.checked,
-              checkPlanes: mogeChk.checked,
+              check: samChk.checked && provCfg.provider !== 'local',
+              checkPlanes: mogeChk.checked && provCfg.provider !== 'local' && provCfg.provider !== 'openrouter',
               provider: provCfg.provider,
               providerFallback: provCfg.providerFallback,
               localBackend: provCfg.localBackend,
               localUrl: provCfg.localUrl,
+              openrouterModel: provCfg.openrouterModel,
+              openrouterKey: provCfg.openrouterKey,
               plan: act.params.plan as PipelineOptions['plan'],
             },
             undefined,
             savedAs,
           );
+        } else if (act.op === 'covisCleanup') {
+          await a.covisCleanup(act.params as { maxViews?: number; singleImageLock?: boolean }, undefined, savedAs);
         } else if (act.op === 'repair') {
           await a.repair(
             act.params.regions as { min: [number, number, number]; max: [number, number, number]; text?: string }[],
@@ -1674,6 +1718,63 @@ export function mountUi(session: Session, mounts: StudioMounts, api?: StudioApi)
       criticFeedback.show(msg, 'ok');
       statusBanner.show(msg, 'ok');
       say(`sdsPolish: loss ${r.initialLoss.toFixed(1)} → ${r.finalLoss.toFixed(1)}`);
+      if (savedAs) await session.saveRun(savedAs);
+    } catch (e) {
+      criticFeedback.show(String((e as Error)?.message ?? e), 'error');
+    } finally {
+      syncRunAvailability();
+      syncPbr();
+    }
+  }
+
+  async function runCovisCleanup() {
+    if (!session.record) return;
+    apiKeyInput.value ? localStorage.setItem('trompe.falKey', apiKeyInput.value) : localStorage.removeItem('trompe.falKey');
+    configureFal(apiKeyInput.value || undefined);
+    syncProvider();
+    covisCleanupBtn.setDisabled(true);
+    criticFeedback.show('Ranking pose co-visible cleanup cameras for unpainted/grazing surfaces…', 'info');
+    try {
+      const r = await session.covisCleanup(
+        { maxViews: 2, singleImageLock: true },
+        (m) => criticFeedback.show(m, 'info'),
+        savedAs,
+      );
+      const msg = r.viewsAdded > 0
+        ? `Co-vis cleanup (+${r.viewsAdded}v, ${money(r.cost)}): painted ${(100 * r.paintedBefore).toFixed(1)}% → ${(100 * r.paintedAfter).toFixed(1)}%, pose affinity ${r.meanPoseCoVisibility.toFixed(2)}.`
+        : `Co-vis cleanup: scene already clean (${(100 * r.paintedBefore).toFixed(1)}% painted, 0 extra views needed).`;
+      criticFeedback.show(msg, 'ok');
+      statusBanner.show(msg, 'ok');
+      say(`covisCleanup: +${r.viewsAdded}v (${(100 * r.paintedBefore).toFixed(1)}% → ${(100 * r.paintedAfter).toFixed(1)}%)`);
+      if (session.record) {
+        vViews.textContent = String(session.record.views.length);
+        vCost.textContent = money(session.record.cost);
+      }
+      applyShading('textured');
+    } catch (e) {
+      criticFeedback.show(String((e as Error)?.message ?? e), 'error');
+    } finally {
+      syncRunAvailability();
+      syncPbr();
+    }
+  }
+
+  async function runHeal() {
+    if (!session.record) return;
+    healBtn.setDisabled(true);
+    criticFeedback.show('Detecting per-(view, part) consensus outliers & replaying with silhouette/ceiling guards…', 'info');
+    try {
+      const r = await session.heal();
+      const partsNote = r.dropViewParts.length
+        ? `${r.dropViewParts.length} view-part outlier(s) masked`
+        : '0 view-part outliers';
+      const viewsNote = r.dropViews.length ? `, dropped views [${r.dropViews.join(', ')}]` : '';
+      const seamNote = r.seamAfter !== undefined ? `, seam ${r.seamBefore?.toFixed(2)} → ${r.seamAfter.toFixed(2)}` : '';
+      const msg = `Healed ${r.viewsEvaluated} views (${r.seconds}s): ${partsNote}${viewsNote}${seamNote}.`;
+      criticFeedback.show(msg, 'ok');
+      statusBanner.show(msg, 'ok');
+      say(`heal: ${partsNote}${viewsNote}${seamNote}`);
+      applyShading('textured');
       if (savedAs) await session.saveRun(savedAs);
     } catch (e) {
       criticFeedback.show(String((e as Error)?.message ?? e), 'error');
@@ -1832,6 +1933,7 @@ export function mountUi(session: Session, mounts: StudioMounts, api?: StudioApi)
     return {
       maxViews: Math.round(budgetSlider.value),
       adaptive: adaptiveChk.checked,
+      autoregressive: autoregressiveChk.checked,
       mode: targetModeSel.value as 'auto' | 'level' | 'object',
       aerial: !obj && aerialChk.checked ? 8 : 0,
       roofs: !obj && aerialChk.checked ? 24 : 0,
@@ -1862,9 +1964,10 @@ export function mountUi(session: Session, mounts: StudioMounts, api?: StudioApi)
       vCost.textContent = `≤${money(q.cost)}`;
       vTime.textContent = `~${Math.max(1, Math.round(q.seconds / 60))}m`;
       const knee = p.budget ? ` · knee ${p.budget.recommendedViews}v` : '';
-      statusBanner.show(`Planned ${p.views.length} cameras (${vCov.textContent}, ≤${money(q.cost)}${knee}).`, 'ok');
+      const avmInfo = p.avm ? ` · AVM ${Math.round(100 * p.avm.meanContextShare)}% ctx${p.avm.bridgeSwaps ? ` (+${p.avm.bridgeSwaps} bridged)` : ''}` : '';
+      statusBanner.show(`Planned ${p.views.length} cameras (${vCov.textContent}, ≤${money(q.cost)}${knee}${avmInfo}).`, 'ok');
       syncViewportHud();
-      say(`planned ${p.views.length} cameras, ≤${money(q.cost)}${knee}`);
+      say(`planned ${p.views.length} cameras, ≤${money(q.cost)}${knee}${avmInfo}`);
     } catch (e) {
       statusBanner.show(String((e as Error)?.message ?? e), 'error');
     }
@@ -1926,14 +2029,17 @@ export function mountUi(session: Session, mounts: StudioMounts, api?: StudioApi)
           ...(SAMPLES.find((x) => x.url === sampleSel.value && x.name === session.level?.name)?.look ?? {}),
           nameParts: provCfg.provider !== 'local',
           check: samChk.checked && provCfg.provider !== 'local',
-          checkPlanes: mogeChk.checked && provCfg.provider !== 'local',
+          checkPlanes: mogeChk.checked && provCfg.provider !== 'local' && provCfg.provider !== 'openrouter',
           styleReference: swatchChk.checked,
+          singleImageLock: autoregressiveChk.checked,
           ...(pinnedNotes.length ? { notes: [...pinnedNotes] } : {}),
           plan: planOpts(),
           provider: provCfg.provider,
           providerFallback: provCfg.providerFallback,
           localBackend: provCfg.localBackend,
           localUrl: provCfg.localUrl,
+          openrouterModel: provCfg.openrouterModel,
+          openrouterKey: provCfg.openrouterKey,
         },
         onEvent,
         savedAs,
