@@ -46,3 +46,19 @@ references/luxor/raw/01_hypostyle_columns.jpg
 
 # Persistent local CLI/MCP jobs
 .potemkin/
+
+# Co-Evolution generated workspaces, WASM caches & large binary render/GLB/MP4/SDF outputs
+coevolution/workspace*/
+coevolution/.rock_cache/
+coevolution/village_aerial/workspace_*/
+public/coevolution*/
+public/*-aerial/
+public/interior-test/
+*.mp4
+*.f16
+*.ltbin
+*.emesh
+
+# Co-Evolution v3 MapAnything environment (coevolution/setup_mapanything_env.sh)
+.venv-mapanything/
+.venv-mapanything-torchnext/
