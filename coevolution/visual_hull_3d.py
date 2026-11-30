@@ -39,6 +39,46 @@ def get_font(sz: int):
     return ImageFont.load_default()
 
 
+def _run_instancerecon_backend(args: argparse.Namespace, views_dir: Path, out_dir: Path) -> None:
+    """Run InstanceRecon N-colored TSDF backend and emit exact visual_hull.json + visual_hull_sheet.png."""
+    import instancerecon_volumes as ir
+
+    ir_views = ir.load_views_from_dir(views_dir)
+    external_masks = None
+    external_masks_loaded = 0
+    if args.sam3_masks:
+        external_masks = ir.load_external_masks(args.sam3_masks, ir_views)
+        external_masks_loaded = sum(len(ms) for ms in external_masks.values())
+
+    res = ir.run_instancerecon_pipeline(
+        views=ir_views,
+        n_colors=max(1, int(args.num_volumes)),
+        grid_n=int(args.grid),
+        external_masks=external_masks,
+        refine_local=bool(args.fine_refine),
+    )
+
+    sheet_name = "visual_hull_sheet.png"
+    ir.render_colored_hull_sheet(res["fusion"], out_dir / sheet_name)
+    out_json = ir.to_visual_hull_json(
+        res,
+        sheet_name=sheet_name,
+        sam3_masks_path=str(args.sam3_masks) if args.sam3_masks else None,
+        external_masks_loaded=external_masks_loaded,
+    )
+    (out_dir / "visual_hull.json").write_text(json.dumps(out_json, indent=2))
+    print(json.dumps({
+        "ok": True,
+        "backend": "instancerecon",
+        "numVolumes": res["coloring"].n_colors,
+        "separability": res["coloring"].separability,
+        "coloringConflicts": res["coloring"].conflict_weight,
+        "fineRefined": bool(args.fine_refine),
+        "overhangClusters": len(out_json["overhangs"]),
+        "totalVoxels": out_json["totalOverhangVoxels"],
+    }))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--views-dir", required=True)
@@ -46,11 +86,19 @@ def main():
     ap.add_argument("--grid", type=int, default=88)
     ap.add_argument("--ma-conf-thr", type=float, default=0.5, help="v3: minimum multi-view confidence for a depth vote")
     ap.add_argument("--no-mapanything", action="store_true", help="ignore MapAnything maps even when present (exact v2 silhouette carving)")
+    ap.add_argument("--backend", choices=["legacy", "instancerecon"], default="legacy", help="3D volume reconstruction backend (default: legacy)")
+    ap.add_argument("--num-volumes", type=int, default=4, help="instancerecon: number of N-colored TSDF volumes (default: 4)")
+    ap.add_argument("--fine-refine", action="store_true", help="instancerecon: enable Step 4 shifted-seam local high-res (5 cm) TSDF refinement")
+    ap.add_argument("--sam3-masks", default=None, help="instancerecon: optional path to precomputed SAM 3 2D masks (.json or .npz)")
     args = ap.parse_args()
 
     views_dir = Path(args.views_dir)
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    if args.backend == "instancerecon":
+        _run_instancerecon_backend(args, views_dir, out_dir)
+        return
+
     manifest = json.loads((views_dir / "views.json").read_text())
     views = manifest["views"]
 

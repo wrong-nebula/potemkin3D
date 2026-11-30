@@ -139,6 +139,28 @@ def main():
     ap.add_argument("--ma-conf-thr", type=float, default=0.5, help="v3: minimum multi-view confidence for a proposal pixel")
     ap.add_argument("--ma-delta-min-mm", type=float, default=8.0, help="v3: metric displacement that makes a pixel a proposal candidate")
     ap.add_argument("--no-mapanything", action="store_true", help="ignore MapAnything maps even when present (exact v2 behaviour)")
+    ap.add_argument(
+        "--clustering",
+        choices=["legacy", "instancerecon"],
+        default="legacy",
+        help="3D proposal clustering backend: 'legacy' (elem_bucket voxel CC, default) or 'instancerecon' (multi-view instance lifting + N-coloring)",
+    )
+    ap.add_argument(
+        "--sam3-masks",
+        default=None,
+        help="Optional path to precomputed SAM 3 2D masks (.npz or .json) used when --clustering instancerecon",
+    )
+    ap.add_argument(
+        "--num-volumes",
+        type=int,
+        default=4,
+        help="instancerecon: number of N-colored TSDF volumes (default: 4)",
+    )
+    ap.add_argument(
+        "--no-write-view-heats",
+        action="store_true",
+        help="Do not write *_residual_heat.png back into --views-dir (keeps --views-dir read-only)",
+    )
     args = ap.parse_args()
 
     views_dir = Path(args.views_dir)
@@ -273,9 +295,10 @@ def main():
         ov_a = np.where(overhang_mask, 0.78, 0.0)[..., None]
         vis = vis * (1.0 - ov_a) + cyan * ov_a
         heat_out_name = f"{v['id']}_residual_heat.png"
-        Image.fromarray(np.clip(vis, 0, 255).astype(np.uint8)).resize((1024, 1024), Image.Resampling.BILINEAR).save(
-            views_dir / heat_out_name
-        )
+        if not args.no_write_view_heats:
+            Image.fromarray(np.clip(vis, 0, 255).astype(np.uint8)).resize((1024, 1024), Image.Resampling.BILINEAR).save(
+                views_dir / heat_out_name
+            )
 
         per_view_cache.append({
             "v": v,
@@ -284,6 +307,7 @@ def main():
             "heat": Image.fromarray(np.clip(vis, 0, 255).astype(np.uint8)),
             "res_deg": res_deg,
             "geo_mask": geo_mask,
+            "geo_nrm_zup": yup_to_zup(geo_nrm[..., :3]),
             "overhang_mask": overhang_mask,
         })
 
@@ -359,9 +383,291 @@ def main():
                 all_view_idx.append(np.full(len(oys), vi, dtype=np.int32))
                 all_uv.append(np.stack([oxs / float(G), oys / float(G)], axis=-1))
 
-    # Aggregate 3D residual points & cluster on a 0.22 m voxel grid + normal-octant coherence
+    # Aggregate 3D residual points & cluster into ranked 3D Design Proposals
     proposals = []
-    if all_pts_zup:
+    ir_meta = None
+    if args.clustering == "instancerecon":
+        import instancerecon_volumes as ir
+
+        ir_views = ir.load_views_from_dir(views_dir)
+        ext_masks = None
+        ext_masks_loaded = 0
+        if args.sam3_masks:
+            ext_masks = ir.load_external_masks(args.sam3_masks, ir_views)
+            ext_masks_loaded = sum(len(ms) for ms in ext_masks.values())
+
+        ir_res = ir.run_instancerecon_pipeline(
+            views=ir_views,
+            n_colors=max(1, int(args.num_volumes)),
+            grid_n=64,
+            external_masks=ext_masks,
+            include_interior=(ext_masks is None),
+            refine_local=False,
+        )
+        coloring = ir_res["coloring"]
+        ir_instances = ir_res["instances"]
+
+        # Score every multi-view Instance3D using actual per-view normal residuals, overhangs, and 3D extent
+        cands = []
+        for inst in ir_instances:
+            res_chunks = []
+            nrm_chunks = []
+            total_mask_px = 0
+            total_ov_px = 0
+            best_vi = None
+            best_vis_score = -1.0
+            for vi_k, mask_2d in inst.masks_by_view.items():
+                if vi_k >= len(per_view_cache):
+                    continue
+                vc = per_view_cache[vi_k]
+                area_k = int(mask_2d.sum())
+                if area_k < 5:
+                    continue
+                gm = vc["geo_mask"]
+                in_geo = mask_2d & gm
+                out_geo = mask_2d & (~gm)
+                n_in = int(in_geo.sum())
+                n_out = int(out_geo.sum())
+                total_mask_px += area_k
+                total_ov_px += n_out
+                if n_in > 0:
+                    res_chunks.append(vc["res_deg"][in_geo].astype(np.float32))
+                    nrm_chunks.append(vc["geo_nrm_zup"][in_geo].astype(np.float32))
+                if n_out > 0:
+                    res_chunks.append(np.full(n_out, 58.0, dtype=np.float32))
+                vis_score = float(area_k) + 1.5 * float(n_out)
+                if vis_score > best_vis_score:
+                    best_vis_score = vis_score
+                    best_vi = vi_k
+
+            if best_vi is None or total_mask_px < 5:
+                continue
+
+            all_r = np.concatenate(res_chunks, axis=0) if res_chunks else np.array([35.0], dtype=np.float32)
+            mean_r = float(np.mean(all_r))
+            p90_r = float(np.percentile(all_r, 90))
+            ov_ratio = float(total_ov_px) / float(max(1, total_mask_px))
+
+            if nrm_chunks:
+                avg_n = np.mean(np.concatenate(nrm_chunks, axis=0), axis=0)
+            else:
+                # Pure-overhang silhouette element (e.g. roof cross finial): point outward toward best camera
+                cam_pos = np.array(views[best_vi].get("cameraPosition", [0.0, 4.0, 12.0]), dtype=np.float32)
+                cam_zup = yup_to_zup(cam_pos)
+                avg_n = cam_zup - inst.center_zup
+            avg_n = avg_n / max(1e-6, float(np.linalg.norm(avg_n)))
+
+            vis_views = sorted(int(k) for k in inst.masks_by_view.keys() if k < len(views))
+            geom_signal = max(0.35, mean_r / 30.0) * (1.0 + 1.8 * ov_ratio)
+            size_factor = math.log1p(max(10, len(inst.points_zup)))
+            mv_factor = 1.0 + 0.55 * (len(vis_views) - 1)
+            struct_factor = 0.50 if inst.is_structural else 1.0
+            sem_factor = 0.70 + 0.30 * max(0.0, min(1.0, float(inst.mean_score)))
+            base_score = size_factor * geom_signal * mv_factor * struct_factor * sem_factor
+
+            cands.append({
+                "base_score": base_score,
+                "inst": inst,
+                "vis_views": vis_views,
+                "best_vi": best_vi,
+                "mean_r": mean_r,
+                "p90_r": p90_r,
+                "ov_ratio": ov_ratio,
+                "avg_n": avg_n,
+                "volume_color": int(coloring.colors[inst.instance_id]),
+            })
+
+        # Greedy diversity-aware top-K selection (soft decay on repeated SAM 3 semantic labels)
+        selected = []
+        remaining = list(cands)
+        label_counts: dict[str, int] = {}
+        while remaining and len(selected) < args.max_proposals:
+            best_idx = 0
+            best_eff = -1.0
+            for ci, c in enumerate(remaining):
+                lbl = str(c["inst"].label or "")
+                decay = (0.65 ** label_counts.get(lbl, 0)) if lbl else 1.0
+                eff = c["base_score"] * decay
+                if eff > best_eff:
+                    best_eff = eff
+                    best_idx = ci
+            chosen = remaining.pop(best_idx)
+            lbl = str(chosen["inst"].label or "")
+            if lbl:
+                label_counts[lbl] = label_counts.get(lbl, 0) + 1
+            selected.append(chosen)
+
+        for rank, c in enumerate(selected, start=1):
+            pid = f"P{rank:02d}"
+            inst = c["inst"]
+            best_vi = c["best_vi"]
+            vis_views = c["vis_views"]
+            mean_r = c["mean_r"]
+            p90_r = c["p90_r"]
+            ov_ratio = c["ov_ratio"]
+            avg_n = c["avg_n"]
+
+            bmin = inst.bbox_min_zup.astype(np.float64)
+            bmax = inst.bbox_max_zup.astype(np.float64)
+            ext = np.maximum(bmax - bmin, 0.05)
+            center = inst.center_zup.astype(np.float64)
+
+            est_d_over_w = round(float(math.tan(math.radians(min(mean_r, 65.0))) * 0.35 + ov_ratio * 0.55), 3)
+            is_structural_tier = (ov_ratio >= 0.08) or (p90_r >= 38.0) or (est_d_over_w >= 0.22)
+            tier = "TIER_2_STRUCTURAL_ORNAMENT" if is_structural_tier else "TIER_1_SHALLOW_RELIEF"
+            spatial_parts = []
+            cx_z, cy_z, cz_z = float(center[0]), float(center[1]), float(center[2])
+            nx_z, ny_z, nz_z = float(avg_n[0]), float(avg_n[1]), float(avg_n[2])
+            if cz_z > 5.0 or (nz_z > 0.65 and cz_z > 2.2):
+                spatial_parts.append("Upper / Roof Crown")
+            elif cz_z < 1.0:
+                spatial_parts.append("Ground / Plinth Level")
+            elif cz_z > 3.2:
+                spatial_parts.append("Upper Elevation")
+            else:
+                spatial_parts.append("Mid Elevation")
+
+            if ny_z < -0.5 or (abs(ny_z) < 0.5 and cy_z < -1.8):
+                spatial_parts.append("Front (-Y)")
+            elif ny_z > 0.5 or (abs(ny_z) < 0.5 and cy_z > 1.8):
+                spatial_parts.append("Rear (+Y)")
+            elif nx_z > 0.5 or cx_z > 1.8:
+                spatial_parts.append("East (+X)")
+            elif nx_z < -0.5 or cx_z < -1.8:
+                spatial_parts.append("West (-X)")
+            spatial_desc = " · ".join(spatial_parts)
+            sem_lbl = str(inst.label or "").strip()
+            if sem_lbl:
+                zone_label = f"{sem_lbl.title()} ({spatial_desc})"
+            else:
+                zone_label = f"{spatial_desc} [InstanceRecon {inst.kind}]"
+
+            routing = (
+                "Synthesize 3D procgen geometry (kitlib_arch trim/quoins/surrounds, Chaikin SDS limit=1 lanterns/brackets, "
+                "shrinkwrap bosses, or Semperian patch/loft awning canopy)"
+                if is_structural_tier
+                else "Emit 0x8007 SDF surface details (G.courses ashlar joints, G.seam, G.rivets, G.fasteners, G.stamp, or kittype.inscribe plaque)"
+            )
+
+            mask_best = inst.masks_by_view[best_vi]
+            G_m = mask_best.shape[0]
+            ys_m, xs_m = np.where(mask_best)
+            u0 = float(np.percentile(xs_m / float(G_m), 2))
+            u1 = float(np.percentile(xs_m / float(G_m), 98))
+            v0 = float(np.percentile(ys_m / float(G_m), 2))
+            v1 = float(np.percentile(ys_m / float(G_m), 98))
+
+            pad = 0.08
+            cu0, cv0 = max(0.0, u0 - pad), max(0.0, v0 - pad)
+            cu1, cv1 = min(1.0, u1 + pad), min(1.0, v1 + pad)
+            if cu1 - cu0 < 0.24:
+                mid = 0.5 * (cu0 + cu1)
+                cu0, cu1 = max(0.0, mid - 0.12), min(1.0, mid + 0.12)
+            if cv1 - cv0 < 0.24:
+                mid = 0.5 * (cv0 + cv1)
+                cv0, cv1 = max(0.0, mid - 0.12), min(1.0, mid + 0.12)
+
+            vc = per_view_cache[best_vi]
+            G_im = vc["klein"].size[0]
+            box_px = (
+                int(cu0 * G_im),
+                int(cv0 * G_im),
+                max(int(cu0 * G_im) + 16, int(cu1 * G_im)),
+                max(int(cv0 * G_im) + 16, int(cv1 * G_im)),
+            )
+
+            crop_h = 240
+            def _prep_crop_ir(im_src: Image.Image) -> Image.Image:
+                cr = im_src.crop(box_px)
+                aspect = cr.size[0] / max(1, cr.size[1])
+                w = max(140, min(320, int(round(crop_h * aspect))))
+                return cr.resize((w, crop_h), Image.Resampling.LANCZOS)
+
+            c_clay = _prep_crop_ir(vc["clay"])
+            c_klein = _prep_crop_ir(vc["klein"])
+            c_heat = _prep_crop_ir(vc["heat"])
+            tw = c_clay.size[0]
+            triplet = Image.new("RGB", (tw * 3 + 12, crop_h + 30), (18, 19, 22))
+            triplet.paste(c_clay, (0, 30))
+            triplet.paste(c_klein, (tw + 6, 30))
+            triplet.paste(c_heat, (tw * 2 + 12, 30))
+            draw = ImageDraw.Draw(triplet)
+            font = make_label_font(14)
+            tier_col = (34, 211, 238) if is_structural_tier else (251, 191, 36)
+            tier_short = "TIER 2 · 3D GEOMETRY" if is_structural_tier else "TIER 1 · 0x8007 RELIEF"
+            lbl_tag = f" · {sem_lbl}" if sem_lbl else ""
+            draw.text((8, 7), f"{pid}{lbl_tag} · {tier_short} · Δθ={mean_r:.1f}° · {views[best_vi]['label']}", fill=tier_col, font=font)
+            crop_name = f"proposal_{pid}.png"
+            triplet.save(out_dir / crop_name)
+
+            center_z = [round(float(x), 3) for x in center]
+            nrm_z = [round(float(x), 3) for x in avg_n]
+            bmin_z = [round(float(x), 3) for x in bmin]
+            bmax_z = [round(float(x), 3) for x in bmax]
+
+            center_y = [center_z[0], center_z[2], -center_z[1]]
+            bmin_y = [bmin_z[0], bmin_z[2], -bmax_z[1]]
+            bmax_y = [bmax_z[0], bmax_z[2], -bmin_z[1]]
+
+            metric_specs, tier_v2 = None, tier
+            if best_vi in ma_views:
+                metric_specs = mm.proposal_metric_specs(ma_views[best_vi], [u0, v0, u1, v1], nrm_z, ground_z, args.ma_conf_thr)
+                if metric_specs and metric_specs.get("measured") and metric_specs.get("tier"):
+                    tier = metric_specs["tier"]
+                    routing = mm.routing_text(tier)
+
+            proposals.append({
+                "id": pid,
+                "zone": zone_label,
+                "semantic_label": sem_lbl,
+                "instance_id": int(inst.instance_id),
+                "volume_color": int(c["volume_color"]),
+                "tier": tier,
+                "routing": routing,
+                "center_zup": center_z,
+                "bbox_min_zup": bmin_z,
+                "bbox_max_zup": bmax_z,
+                "extent_m": [round(float(x), 3) for x in ext],
+                "normal_zup": nrm_z,
+                "center_yup": [round(x, 3) for x in center_y],
+                "bbox_min_yup": [round(x, 3) for x in bmin_y],
+                "bbox_max_yup": [round(x, 3) for x in bmax_y],
+                "mean_residual_deg": round(mean_r, 1),
+                "p90_residual_deg": round(p90_r, 1),
+                "overhang_ratio": round(ov_ratio, 3),
+                "est_depth_to_width": est_d_over_w,
+                "views_seen": [views[k]["id"] for k in vis_views],
+                "best_view": views[best_vi]["id"],
+                "best_view_idx": best_vi,
+                "uv_box": [round(u0, 3), round(v0, 3), round(u1, 3), round(v1, 3)],
+                "crop": crop_name,
+                "point_count": int(len(inst.points_zup)),
+            })
+            if best_vi in ma_views:
+                proposals[-1]["metricSpecs"] = metric_specs
+                proposals[-1]["routingEvidence"] = {
+                    "basis": ("metric-delta" if metric_specs and metric_specs.get("measured") and metric_specs.get("tier")
+                              else "normal-residual (metric displacement inside the noise band)" if metric_specs and metric_specs.get("measured")
+                              else "normal-residual (no multi-view-confirmed metric depth)"),
+                    "tierFromNormalResidual": tier_v2,
+                    "normalResidualAgrees": tier_v2 == tier,
+                }
+
+        discovered_labels = sorted({str(inst.label).strip() for inst in ir_instances if str(inst.label).strip()})
+        ir_meta = {
+            "num_volumes": coloring.n_colors,
+            "coloring_conflicts": coloring.conflict_weight,
+            "total_edge_weight": coloring.total_edge_weight,
+            "separability": coloring.separability,
+            "solver": coloring.solver_used,
+            "num_instances_3d": len(ir_instances),
+            "multi_view_instances_3d": int(ir_res["instanceStats"]["multiViewInstances3d"]),
+            "sam3_masks_path": str(args.sam3_masks) if args.sam3_masks else None,
+            "external_masks_loaded": int(ext_masks_loaded),
+            "discovered_semantic_labels": discovered_labels,
+            "timing_ms": ir_res["timingMs"],
+        }
+    elif all_pts_zup:
         P = np.concatenate(all_pts_zup, axis=0)
         N = np.concatenate(all_nrm_zup, axis=0)
         R = np.concatenate(all_res_deg, axis=0)
@@ -685,8 +991,10 @@ def main():
             x1, y1 = ox + int(u1 * tile), oy + int(v1 * tile)
             col_box = (34, 211, 238) if p["tier"] == "TIER_2_STRUCTURAL_ORNAMENT" else (251, 191, 36)
             sdraw.rectangle([x0, y0, x1, y1], outline=col_box, width=3)
-            sdraw.rectangle([x0, max(oy + 24, y0 - 18), x0 + 44, max(oy + 42, y0)], fill=col_box)
-            sdraw.text((x0 + 5, max(oy + 25, y0 - 17)), p["id"], fill=(12, 14, 18), font=lfont)
+            tag = f"{p['id']} {p['semantic_label']}" if p.get("semantic_label") else p["id"]
+            tag_w = max(44, 10 + 8 * len(tag))
+            sdraw.rectangle([x0, max(oy + 24, y0 - 18), min(ox + tile, x0 + tag_w), max(oy + 42, y0)], fill=col_box)
+            sdraw.text((x0 + 5, max(oy + 25, y0 - 17)), tag, fill=(12, 14, 18), font=lfont)
 
     sheet_path = out_dir / "proposals_sheet.png"
     sheet.save(sheet_path)
@@ -711,11 +1019,13 @@ def main():
     h_sheet.save(out_dir / "residual_sheet.png")
 
     summary = {
+        "clustering": args.clustering,
         "meanResidualDeg": round(avg_res, 2),
         "highResidualPct": round(avg_hi, 2),
         "overhangPct": round(avg_ov, 2),
         "tier1Count": sum(1 for p in proposals if p["tier"] == "TIER_1_SHALLOW_RELIEF"),
         "tier2Count": sum(1 for p in proposals if p["tier"] == "TIER_2_STRUCTURAL_ORNAMENT"),
+        **({"instancerecon": ir_meta} if ir_meta is not None else {}),
         **({
             "depthBackend": "mapanything",
             "suppressedHallucinationPct": round(100.0 * ma_suppressed / max(1, ma_candidates), 2),
