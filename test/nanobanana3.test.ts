@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import * as THREE from 'three/webgpu';
 import { describe, expect, it } from 'vitest';
 import { bakeSceneFastSdfTexture } from '../src/nanobanana3/fast-sdf-ao-tsl.ts';
+import { runNanoBanana3PotemkinPipeline } from '../src/nanobanana3/gemini-cli-runner.ts';
 import {
   JolteonWasmRuntime,
   buildJolteonPipeScript,
@@ -256,5 +258,43 @@ describe('RADIANT multi-bounce GI & Jolteon WASM renderer integration', () => {
     const decodedPng = decodePngRgba(res.pngBytes);
     expect(decodedPng.width).toBe(320);
     expect(decodedPng.height).toBe(240);
+  });
+
+  it('runs the offline Nano Banana 3 CLI pipeline with precomputed maps and emits a viewer-compatible manifest + GLB', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'potemkin-nb3-offline-'));
+    try {
+      const base = resolve(process.cwd(), 'public/nanobanana3/sento_bathhouse');
+      const manifest = await runNanoBanana3PotemkinPipeline({
+        id: 'offline_smoke',
+        title: 'Offline Smoke Scene',
+        outDir: tmpDir,
+        photoPath: join(base, 'photo.png'),
+        depthPath: join(base, 'depth_hilbert.png'),
+        normalsPath: join(base, 'normals_rgb.png'),
+        gridW: 64,
+        gridH: 48,
+        atlasW: 256,
+        atlasH: 128,
+        multiViewInpaint: false,
+        geminiBin: '/nonexistent/gemini-api',
+      });
+
+      expect(manifest.id).toBe('offline_smoke');
+      expect(manifest.pointCloudGridW).toBe(64);
+      expect(manifest.pointCloudGridH).toBe(48);
+      expect(manifest.cameras.hero.pos).toHaveLength(3);
+      expect(manifest.cameras.left.pos).toHaveLength(3);
+      expect(manifest.cameras.right.pos).toHaveLength(3);
+      expect(manifest.cameras.walk.pos).toHaveLength(3);
+      expect(manifest.orbPos).toHaveLength(3);
+      expect(manifest.metrics.potemkinTriangles).toBeGreaterThan(1000);
+      expect(manifest.files.viewLeft).toBe('novel_left_painted.png');
+      expect(manifest.files.potemkinGlb).toBe('potemkin.glb');
+
+      const glbBytes = readFileSync(join(tmpDir, manifest.files.potemkinGlb));
+      expect(new DataView(glbBytes.buffer, glbBytes.byteOffset, glbBytes.byteLength).getUint32(0, true)).toBe(0x46546c67);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

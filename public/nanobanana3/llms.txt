@@ -13,22 +13,120 @@ This document gives AI coding agents and graphics engineers the exact, reproduci
 
 ## Quickstart for Agents (Reproduce on Any New Photo or Prompt)
 
+Requires **Node.js >= 22.12** (uses `--experimental-strip-types`, zero build step for CLI). PNG inputs work with zero external binaries (`ffmpeg` on `PATH` is only needed for JPEG/WebP conversion).
+
 ```bash
 git clone https://github.com/wrong-nebula/potemkin3D.git
 cd potemkin3D
 npm install
-npm test
+npx vitest run test/nanobanana3.test.ts
 ```
 
-Programmatic end-to-end pipeline in TypeScript (`src/nanobanana3/`):
+### Option A — 1-Command CLI (Recommended)
+
+The optional Nano Banana 3 CLI (`scripts/nanobanana3-cli.mjs`) auto-selects the first available backend:
+`GEMINI_API_KEY` (direct Gemini Interactions REST API, no extra binary required), local `gemini-api` CLI if installed, `FAL_KEY` (`google/nano-banana-3`), or offline pre-generated maps.
+
+```bash
+# 1) Full prompt -> 4:3 view -> metric depth + normals -> multi-view inpaint -> watertight Potemkin 3D GLB
+GEMINI_API_KEY="your-key" npm run nanobanana3 -- \
+  --prompt "Sunlit Kyoto sento bathhouse hall, 4:3 architectural lens, tiled columns, cypress plunge tub, Mount Fuji mural on back wall" \
+  --id my_scene --title "My Scene"
+
+# 2) Start from an existing 4:3 photo (uses GEMINI_API_KEY or FAL_KEY)
+GEMINI_API_KEY="your-key" npm run nanobanana3 -- --photo ./my_photo.png --id my_scene
+
+# 3) 100% offline with pre-generated Nano Banana 3 maps (ZERO API keys required)
+# Omit --out-dir to write into public/nanobanana3/offline_demo so it appears directly in the viewer
+npm run nanobanana3 -- \
+  --photo ./public/nanobanana3/sento_bathhouse/photo.png \
+  --depth ./public/nanobanana3/sento_bathhouse/depth_hilbert.png \
+  --normals ./public/nanobanana3/sento_bathhouse/normals_rgb.png \
+  --id offline_demo --out-dir ./tmp_offline_demo --no-inpaint
+```
+
+Preview any generated scene (written to `public/nanobanana3/<id>/`) live in the WebGPU Seeing Space viewer:
+
+```bash
+npm run dev
+# Open: http://localhost:5178/nanobanana3.html?scene=my_scene
+```
+
+### Option B — Direct Gemini Interactions REST API (`gemini-nano-banana-3`)
+
+If your agent calls Nano Banana 3 directly (without using the CLI or SDK), send `POST https://generativelanguage.googleapis.com/v1beta/interactions` with headers `Content-Type: application/json` and `X-Goog-Api-Key: $GEMINI_API_KEY`. The generated PNG base64 is returned in `steps[].content[]` (or `outputs[]`) where `type == "image"`:
+
+1. **Text → 4:3 first view**:
+
+```json
+{
+  "model": "gemini-nano-banana-3",
+  "input": "<4:3 architectural scene prompt>",
+  "generation_config": { "thinking_level": "minimal" },
+  "response_format": { "type": "image", "aspect_ratio": "4:3", "image_size": "1K", "mime_type": "image/png" },
+  "stream": false
+}
+```
+
+2. **Same-frame metric depth or surface normals** (use the exact Step 2 or Step 3 prompt below):
+
+```json
+{
+  "model": "gemini-nano-banana-3",
+  "input": [{
+    "type": "user_input",
+    "content": [
+      { "type": "image", "data": "<photo_png_base64>", "mime_type": "image/png", "resolution": "high" },
+      { "type": "text", "text": "<exact depth or normal prompt from Step 2 / Step 3>" }
+    ]
+  }],
+  "generation_config": { "thinking_level": "medium" },
+  "response_format": { "type": "image", "image_size": "1K", "mime_type": "image/png" },
+  "stream": false
+}
+```
+
+3. **Hard-mask disocclusion inpainting** (white = `255` unseen gap to paint, black = `0` locked observed pixels):
+
+```json
+{
+  "model": "gemini-nano-banana-3",
+  "input": [{
+    "type": "user_input",
+    "content": [
+      {
+        "type": "image",
+        "data": "<novel_guide_png_base64>",
+        "mime_type": "image/png",
+        "resolution": "high",
+        "annotations": [{ "type": "image_metadata", "reference_type": "base_image" }]
+      },
+      {
+        "type": "image",
+        "data": "<novel_mask_png_base64>",
+        "mime_type": "image/png",
+        "annotations": [{ "type": "image_metadata", "reference_type": "mask" }]
+      },
+      {
+        "type": "text",
+        "text": "Seamlessly continue existing architectural materials across the masked gaps under matching ambient lighting."
+      }
+    ]
+  }],
+  "generation_config": { "thinking_level": "minimal" },
+  "response_format": { "type": "image", "image_size": "1K", "mime_type": "image/png" },
+  "stream": false
+}
+```
+
+### Option C — Runnable Programmatic TypeScript Pipeline
+
+Run verbatim inside `potemkin3D` with `node --experimental-strip-types reconstruct_demo.ts`:
 
 ```ts
-import {
-  buildDepthPrompt,
-  buildNormalPrompt,
-  decodeHilbertDepth,
-  decodeSurfaceNormals,
-} from './src/nanobanana3/perception.ts';
+import fs from 'node:fs';
+import { decodeHilbertDepth, decodeSurfaceNormals } from './src/nanobanana3/perception.ts';
+import { decodePngRgba, encodePngRgba } from './src/nanobanana3/png-codec.ts';
 import {
   buildFullPotemkinGeometry,
   buildPointCloudData,
@@ -39,21 +137,38 @@ import {
   serializePotemkinGlb,
 } from './src/nanobanana3/reconstruct.ts';
 
-// 1. Prompt Nano Banana 3 (gemini-nano-banana-3) for:
-//    (a) a 4:3 architectural photo
-//    (b) pixel-aligned metric depth using buildDepthPrompt('scene_calibrated_strict')
-//    (c) pixel-aligned surface normals using buildNormalPrompt('structural_9_anchor')
-// 2. Decode dense metric geometry:
-const depth = decodeHilbertDepth(depthRgba, w, h, { clipMaxM: 45.0 });
-const normals = decodeSurfaceNormals(normalRgba, w, h, 'opengl');
-// 3. Screened-Poisson normal-depth refinement & point cloud:
-const grid = integrateNormalDepth(photoRgba, w, h, depth.depthMeters, w, h, normals.normals, w, h, {
-  gridW: 288, gridH: 216, fovYDeg: 54,
-});
+const photo = decodePngRgba(new Uint8Array(fs.readFileSync('public/nanobanana3/sento_bathhouse/photo.png')));
+const depthPng = decodePngRgba(new Uint8Array(fs.readFileSync('public/nanobanana3/sento_bathhouse/depth_hilbert.png')));
+const normPng = decodePngRgba(new Uint8Array(fs.readFileSync('public/nanobanana3/sento_bathhouse/normals_rgb.png')));
+
+// 1. Decode dense metric geometry (Hilbert RGB + Barron inverse transform; 9-anchor OpenGL normals)
+const depth = decodeHilbertDepth(depthPng.rgba, depthPng.width, depthPng.height, { clipMaxM: 45.0 });
+const normals = decodeSurfaceNormals(normPng.rgba, normPng.width, normPng.height, 'opengl');
+
+// 2. Screened-Poisson normal-depth refinement & metric 3D point cloud
+const fovYDeg = 54;
+const grid = integrateNormalDepth(
+  photo.rgba, photo.width, photo.height,
+  depth.depthMeters, depthPng.width, depthPng.height,
+  normals.normals, normPng.width, normPng.height,
+  { gridW: 288, gridH: 216, fovYDeg },
+);
 const pointCloud = buildPointCloudData(grid, true);
-// 4. Watertight foreground/background decomposition + disocclusion + GLB export:
+
+// 3. Watertight foreground/background decomposition + disocclusion + GLB export
 const potemkin = buildFullPotemkinGeometry(grid);
-// Render displaced novel views -> inpaint disoccluded masks -> consolidatePotemkinUvAtlas -> deriveIntrinsicPbrAtlases -> serializePotemkinGlb
+const heroPose = { pos: [0, 0, 0] as [number, number, number], target: [0, 0, -4] as [number, number, number], fovYDeg };
+const leftPose = { pos: [-0.45, 0.04, -0.15] as [number, number, number], target: [0.05, -0.02, -4] as [number, number, number], fovYDeg: fovYDeg + 4 };
+const leftView = renderNovelDisocclusionView(potemkin.merged, photo.rgba, photo.width, photo.height, grid, leftPose, 640, 480);
+// (Optionally inpaint leftView.compositeRgba using leftView.maskRgba via Nano Banana 3 before consolidating)
+const atlas = consolidatePotemkinUvAtlas(potemkin.merged, [
+  { pose: heroPose, rgba: photo.rgba, width: photo.width, height: photo.height, zBuffer: grid.refinedDepth, zWidth: grid.gridW, zHeight: grid.gridH, weightBoost: 1.35 },
+  { pose: leftPose, rgba: leftView.compositeRgba, width: 640, height: 480, zBuffer: leftView.zBuffer, zWidth: 640, zHeight: 480, weightBoost: 0.9 },
+], 1536, 768);
+const pbr = deriveIntrinsicPbrAtlases(atlas, 1536, 768);
+const glb = serializePotemkinGlb(potemkin.parts, encodePngRgba(pbr.albedoRgba, 1536, 768), encodePngRgba(pbr.ormRgba, 1536, 768));
+fs.writeFileSync('out_potemkin.glb', glb);
+console.log(`Wrote out_potemkin.glb (${glb.byteLength} bytes, ${pointCloud.count} pts, ${potemkin.merged.indices.length / 3} tris)`);
 ```
 
 ---
@@ -147,7 +262,7 @@ const normal = [nx / len, ny / len, nz / len];
 
 1. **Screened-Poisson Normal-Depth Fusion**:
    - Downsample to a working reconstruction grid (e.g. `288x216` for real-time browser point clouds).
-   - Iteratively solve `div(grad(log z))` against the normal-implied log-depth slopes `(-nx / (nz * fx), ny / (nz * fy))` anchored by a soft data fidelity term to the decoded Hilbert metric depth `z_0`.
+   - Iteratively solve `div(grad(log z))` against the perspective-correct normal-implied log-depth slopes `(+nx / (denom * fx), -ny / (denom * fy))`, where `denom = max(0.24, nz - nx * xn - ny * yn)` (reducing to `(+nx / (nz * fx), -ny / (nz * fy))` near the optical axis), anchored by a soft data fidelity term to the decoded Hilbert metric depth `z_0`.
    - Gate neighbor couplings across large depth jumps (`|log(z_a / z_b)| > threshold`) so sharp foreground silhouettes (such as columns in front of a back wall) never smear or bridge across empty space.
 2. **Pinhole Camera Back-Projection**:
    ```ts

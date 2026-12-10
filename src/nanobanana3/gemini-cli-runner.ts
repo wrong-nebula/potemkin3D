@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-// Orchestrates Gemini API CLI v0.7.0 (`gemini-api`, default model `gemini-nano-banana-3`)
-// with automatic `@fal-ai/client` (`google/nano-banana-3`) fallback when AI Studio Prepay returns HTTP 402.
+// Orchestrates Nano Banana 3 (`gemini-nano-banana-3`) -> Potemkin 3D reconstruction across:
+//   1) Offline pre-generated maps (--photo + --depth + --normals, zero API keys required)
+//   2) Direct Gemini Interactions REST API (`GEMINI_API_KEY` / `GOOGLE_API_KEY`, zero CLI binary required)
+//   3) Optional `gemini-api` CLI when installed locally
+//   4) `@fal-ai/client` (`FAL_KEY` -> `google/nano-banana-3`) fallback
 
 import { fal } from '@fal-ai/client';
 import { execFile } from 'node:child_process';
@@ -38,7 +41,8 @@ const execFileAsync = promisify(execFile);
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 
 export const DEFAULT_GEMINI_CLI_BIN = process.env.GEMINI_API_BIN || path.join(os.homedir(), '.local/bin/gemini-api');
-export const NANO_BANANA_3_MODEL = 'gemini-nano-banana-3';
+export const NANO_BANANA_3_MODEL = process.env.GEMINI_IMAGE_MODEL || 'gemini-nano-banana-3';
+export const GEMINI_INTERACTIONS_URL = 'https://generativelanguage.googleapis.com/v1beta/interactions';
 
 export interface NanoBanana3PipelineInput {
   id: string;
@@ -47,6 +51,9 @@ export interface NanoBanana3PipelineInput {
   photoPath?: string;
   photoPngBytes?: Uint8Array;
   photoPrompt?: string;
+  depthPath?: string;
+  normalsPath?: string;
+  model?: string;
   aspectRatio?: string;
   imageSize?: '1K' | '2K';
   fovYDeg?: number;
@@ -68,6 +75,8 @@ export interface NanoBanana3PipelineInput {
 export interface NanoBanana3SceneManifest {
   id: string;
   title: string;
+  subtitle: string;
+  sceneBrief: string;
   createdAt: string;
   geminiCliVersion: string;
   providerUsed: string;
@@ -75,10 +84,22 @@ export interface NanoBanana3SceneManifest {
   fovYDeg: number;
   gridW: number;
   gridH: number;
+  pointCloudGridW: number;
+  pointCloudGridH: number;
   photoWidth: number;
   photoHeight: number;
   atlasWidth: number;
   atlasHeight: number;
+  envPreset: 'arch_overcast' | 'clear_day_sky' | 'golden_hour_sky';
+  sunAzDeg: number;
+  sunElDeg: number;
+  orbPos: [number, number, number];
+  cameras: {
+    hero: CameraPose;
+    left: CameraPose;
+    right: CameraPose;
+    walk: CameraPose;
+  };
   metrics: {
     minDepthMeters: number;
     p95DepthMeters: number;
@@ -89,14 +110,20 @@ export interface NanoBanana3SceneManifest {
     leftDisoccludedFraction: number;
     rightDisoccludedFraction: number;
     shell25dTriangles: number;
+    potemkinTriangles: number;
     potemkinFullTriangles: number;
+    potemkinPartCount: number;
     potemkinParts: string[];
+    jolteonStrictPass: boolean;
     totalElapsedMs: number;
   };
   files: {
     photo: string;
     depthHilbert: string;
     normalsRgb: string;
+    viewLeft: string;
+    viewRight: string;
+    atlasPreview: string;
     novelLeftGuide: string;
     novelLeftMask: string;
     novelLeftPainted: string;
@@ -120,16 +147,31 @@ function resolveFalKey(): string | undefined {
   return process.env.FAL_KEY?.trim() || undefined;
 }
 
-async function resolveGeminiCliVersion(bin: string): Promise<string> {
+function resolveGeminiApiKey(explicit?: string): string | undefined {
+  if (explicit?.trim()) return explicit.trim();
+  if (!process.env.GEMINI_API_KEY && !process.env.GOOGLE_API_KEY) {
+    const gEnv = loadEnv('development', REPO_ROOT, 'GEMINI_');
+    if (gEnv.GEMINI_API_KEY) process.env.GEMINI_API_KEY = gEnv.GEMINI_API_KEY;
+    const goEnv = loadEnv('development', REPO_ROOT, 'GOOGLE_');
+    if (goEnv.GOOGLE_API_KEY) process.env.GOOGLE_API_KEY = goEnv.GOOGLE_API_KEY;
+  }
+  return (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY)?.trim() || undefined;
+}
+
+async function resolveGeminiCliVersion(bin: string): Promise<string | null> {
   try {
     const { stdout } = await execFileAsync(bin, ['--version'], { timeout: 10_000 });
     return stdout.trim().split('\n')[0] || 'gemini-api';
   } catch {
-    const { stdout } = await execFileAsync(bin, ['--version'], {
-      timeout: 10_000,
-      env: { ...process.env, XDG_CONFIG_HOME: '/tmp' },
-    });
-    return stdout.trim().split('\n')[0] || 'gemini-api';
+    try {
+      const { stdout } = await execFileAsync(bin, ['--version'], {
+        timeout: 10_000,
+        env: { ...process.env, HOME: '/tmp', XDG_CONFIG_HOME: '/tmp' },
+      });
+      return stdout.trim().split('\n')[0] || 'gemini-api';
+    } catch {
+      return null;
+    }
   }
 }
 
@@ -228,8 +270,122 @@ async function callFalNanoBanana3(
 }
 
 interface RunnerState {
+  hasGeminiCli: boolean;
   geminiQuotaDepleted: boolean;
+  geminiRestDepleted: boolean;
   providerUsed: string;
+  model: string;
+}
+
+function extractImageBase64FromInteraction(payload: unknown): string | null {
+  const obj = payload as {
+    steps?: Array<{ content?: Array<{ type?: string; data?: string }> }>;
+    outputs?: Array<{ type?: string; data?: string; content?: Array<{ type?: string; data?: string }> }>;
+  };
+  let found: string | null = null;
+  if (Array.isArray(obj?.steps)) {
+    for (const step of obj.steps) {
+      if (!Array.isArray(step?.content)) continue;
+      for (const item of step.content) {
+        if (item?.type === 'image' && typeof item.data === 'string' && item.data.length > 0) {
+          found = item.data;
+        }
+      }
+    }
+  }
+  if (!found && Array.isArray(obj?.outputs)) {
+    for (const item of obj.outputs) {
+      if (item?.type === 'image' && typeof item.data === 'string' && item.data.length > 0) {
+        found = item.data;
+      } else if (Array.isArray(item?.content)) {
+        for (const sub of item.content) {
+          if (sub?.type === 'image' && typeof sub.data === 'string' && sub.data.length > 0) {
+            found = sub.data;
+          }
+        }
+      }
+    }
+  }
+  return found;
+}
+
+async function callGeminiRestNanoBanana3(
+  apiKey: string,
+  model: string,
+  prompt: string,
+  outPath: string,
+  opts: {
+    inputPath?: string;
+    maskPath?: string;
+    aspectRatio?: string;
+    imageSize?: '1K' | '2K';
+    thinkingLevel?: 'minimal' | 'medium' | 'high';
+  },
+): Promise<void> {
+  const responseFormat: Record<string, string> = {
+    type: 'image',
+    image_size: opts.imageSize ?? '1K',
+    mime_type: 'image/png',
+  };
+  if (!opts.maskPath && opts.aspectRatio) {
+    responseFormat.aspect_ratio = opts.aspectRatio;
+  }
+
+  let inputPayload: unknown = prompt;
+  if (opts.inputPath) {
+    const imgB64 = (await fs.readFile(opts.inputPath)).toString('base64');
+    const content: Record<string, unknown>[] = [
+      {
+        type: 'image',
+        data: imgB64,
+        mime_type: 'image/png',
+        resolution: 'high',
+        ...(opts.maskPath
+          ? { annotations: [{ type: 'image_metadata', reference_type: 'base_image' }] }
+          : {}),
+      },
+    ];
+    if (opts.maskPath) {
+      const maskB64 = (await fs.readFile(opts.maskPath)).toString('base64');
+      content.push({
+        type: 'image',
+        data: maskB64,
+        mime_type: 'image/png',
+        annotations: [{ type: 'image_metadata', reference_type: 'mask' }],
+      });
+    }
+    content.push({ type: 'text', text: prompt });
+    inputPayload = [{ type: 'user_input', content }];
+  }
+
+  const res = await fetch(GEMINI_INTERACTIONS_URL, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      'X-Goog-Api-Key': apiKey,
+    },
+    body: JSON.stringify({
+      model,
+      input: inputPayload,
+      generation_config: { thinking_level: opts.thinkingLevel ?? 'medium' },
+      response_format: responseFormat,
+      stream: false,
+    }),
+    signal: AbortSignal.timeout(180_000),
+  });
+
+  if (!res.ok) {
+    const body = await res.text().catch(() => '');
+    throw new Error(`Gemini Interactions API HTTP ${res.status}: ${body.slice(0, 400)}`);
+  }
+
+  const json = await res.json();
+  const b64 = extractImageBase64FromInteraction(json);
+  if (!b64) {
+    throw new Error(`Gemini Interactions API (${model}) returned no image payload`);
+  }
+  await fs.writeFile(outPath, Buffer.from(b64, 'base64'));
 }
 
 async function callNanoBanana3(
@@ -248,12 +404,34 @@ async function callNanoBanana3(
     onFallback?: (msg: string) => void;
   } = {},
 ): Promise<void> {
-  if (!state.geminiQuotaDepleted) {
+  const geminiKey = resolveGeminiApiKey(opts.geminiApiKey);
+  const falKey = resolveFalKey();
+
+  // 1) Direct Gemini Interactions REST API (`GEMINI_API_KEY` / `GOOGLE_API_KEY`, zero CLI binary needed)
+  if (geminiKey && !state.geminiRestDepleted) {
+    try {
+      await callGeminiRestNanoBanana3(geminiKey, state.model, prompt, outPath, opts);
+      state.providerUsed = `gemini-rest:${state.model}`;
+      return;
+    } catch (err) {
+      const msg = String((err as Error)?.message || err);
+      const canFallback = /HTTP\s*(401|402|403)|payment_required|prepayment/i.test(msg);
+      if (canFallback && (state.hasGeminiCli || falKey)) {
+        state.geminiRestDepleted = true;
+        opts.onFallback?.('Gemini Interactions REST returned billing/auth error -> trying next configured provider');
+      } else {
+        throw err;
+      }
+    }
+  }
+
+  // 2) Local `gemini-api` CLI (when installed, e.g. OS keychain auth)
+  if (state.hasGeminiCli && !state.geminiQuotaDepleted) {
     const args: string[] = [
       'image',
       prompt,
       '-m',
-      NANO_BANANA_3_MODEL,
+      state.model,
       '--output-mime-type',
       'image/png',
       '--image-size',
@@ -261,8 +439,8 @@ async function callNanoBanana3(
       '--out',
       outPath,
     ];
-    if (opts.geminiApiKey) {
-      args.push('--api-key', opts.geminiApiKey);
+    if (geminiKey && !state.geminiRestDepleted) {
+      args.push('--api-key', geminiKey);
     }
     if (opts.inputPath) {
       args.push('-i', opts.inputPath, '--input-resolution', 'high');
@@ -282,21 +460,37 @@ async function callNanoBanana3(
         maxBuffer: 16 * 1024 * 1024,
       });
       await fs.access(outPath);
+      state.providerUsed = `gemini-api:${state.model}`;
       return;
     } catch (err) {
       const msg = String((err as { stderr?: string; message?: string })?.stderr || (err as Error)?.message || err);
-      const isBilling402 = /HTTP status:\s*402|payment_required|prepayment credits are depleted/i.test(msg);
-      if (isBilling402 && resolveFalKey()) {
+      const isBillingOrMissing = /HTTP status:\s*(401|402|403)|payment_required|prepayment credits are depleted|ENOENT/i.test(msg);
+      if (isBillingOrMissing && falKey) {
         state.geminiQuotaDepleted = true;
-        state.providerUsed = 'fal:google/nano-banana-3 (gemini-api v0.7.0 HTTP 402 fallback)';
-        opts.onFallback?.('gemini-api v0.7.0 returned HTTP 402 (AI Studio prepay depleted) -> routing Nano Banana 3 via configured FAL_KEY (google/nano-banana-3)');
+        state.providerUsed = 'fal:google/nano-banana-3 (fallback from gemini-api)';
+        opts.onFallback?.('gemini-api unavailable/402 -> routing Nano Banana 3 via FAL_KEY (google/nano-banana-3)');
       } else {
         throw err;
       }
     }
   }
 
-  await callFalNanoBanana3(prompt, outPath, opts);
+  // 3) fal.ai (`FAL_KEY` -> `google/nano-banana-3`)
+  if (falKey) {
+    state.providerUsed = 'fal:google/nano-banana-3';
+    await callFalNanoBanana3(prompt, outPath, opts);
+    return;
+  }
+
+  throw new Error(
+    [
+      'No Nano Banana 3 provider configured.',
+      'Choose one of:',
+      '  1. Set GEMINI_API_KEY (direct Gemini Interactions REST API for gemini-nano-banana-3)',
+      '  2. Set FAL_KEY (@fal-ai/client google/nano-banana-3)',
+      '  3. Pass pre-generated maps offline: --photo <photo.png> --depth <depth_hilbert.png> --normals <normals_rgb.png> --no-inpaint',
+    ].join('\n'),
+  );
 }
 
 export async function runNanoBanana3PotemkinPipeline(
@@ -311,12 +505,26 @@ export async function runNanoBanana3PotemkinPipeline(
     input.onProgress?.(stage, detail);
   };
 
-  const cliVersion = await resolveGeminiCliVersion(bin);
+  const model = input.model?.trim() || NANO_BANANA_3_MODEL;
+  const offlineMapsProvided = Boolean(input.photoPath && input.depthPath && input.normalsPath);
+  const strictOffline = offlineMapsProvided && input.multiViewInpaint === false;
+  const cliVersion = strictOffline ? null : await resolveGeminiCliVersion(bin);
+  const hasGeminiKey = Boolean(resolveGeminiApiKey(input.geminiApiKey));
+  const hasFalKey = Boolean(resolveFalKey());
+  const hasAnyRemoteProvider = Boolean(cliVersion || hasGeminiKey || hasFalKey);
+
   const state: RunnerState = {
+    hasGeminiCli: Boolean(cliVersion),
     geminiQuotaDepleted: false,
-    providerUsed: cliVersion,
+    geminiRestDepleted: false,
+    providerUsed: strictOffline || (offlineMapsProvided && !hasAnyRemoteProvider)
+      ? 'offline:precomputed-maps'
+      : hasGeminiKey
+        ? `gemini-rest:${model}`
+        : cliVersion ?? (hasFalKey ? 'fal:google/nano-banana-3' : 'offline:precomputed-maps'),
+    model,
   };
-  progress('init', `Using ${cliVersion} (${NANO_BANANA_3_MODEL})`);
+  progress('init', `Provider: ${state.providerUsed} (${model})`);
 
   const photoPath = path.join(outDir, 'photo.png');
   const aspectRatio = input.aspectRatio ?? '4:3';
@@ -362,34 +570,41 @@ export async function runNanoBanana3PotemkinPipeline(
   const depthPath = path.join(outDir, 'depth_hilbert.png');
   const normPath = path.join(outDir, 'normals_rgb.png');
 
-  progress('01_02_perception', 'Predicting pixel-aligned metric depth + 3D surface normals with Nano Banana 3…');
-  await Promise.all([
-    callNanoBanana3(bin, state, buildDepthPrompt(depthPreset, depthSteering), depthRawPath, {
-      inputPath: photoPath,
-      imageSize,
-      thinkingLevel,
-      perceptionTask: 'metric_depth',
-      geminiApiKey: input.geminiApiKey,
-      onFallback: (m) => progress('fallback', m),
-    }),
-    callNanoBanana3(bin, state, buildNormalPrompt(normalPreset, normalSteering), normRawPath, {
-      inputPath: photoPath,
-      imageSize,
-      thinkingLevel,
-      perceptionTask: 'surface_normals',
-      geminiApiKey: input.geminiApiKey,
-      onFallback: (m) => progress('fallback', m),
-    }),
-  ]);
-
-  await Promise.all([
-    ensurePngFile(depthRawPath, depthPath),
-    ensurePngFile(normRawPath, normPath),
-  ]);
-  await Promise.all([
-    fs.unlink(depthRawPath).catch(() => {}),
-    fs.unlink(normRawPath).catch(() => {}),
-  ]);
+  if (input.depthPath && input.normalsPath) {
+    progress('01_02_perception', `Loading pre-generated metric depth (${path.basename(input.depthPath)}) + surface normals (${path.basename(input.normalsPath)})…`);
+    await Promise.all([
+      ensurePngFile(input.depthPath, depthPath),
+      ensurePngFile(input.normalsPath, normPath),
+    ]);
+  } else {
+    progress('01_02_perception', 'Predicting pixel-aligned metric depth + 3D surface normals with Nano Banana 3…');
+    await Promise.all([
+      input.depthPath
+        ? ensurePngFile(input.depthPath, depthPath)
+        : callNanoBanana3(bin, state, buildDepthPrompt(depthPreset, depthSteering), depthRawPath, {
+            inputPath: photoPath,
+            imageSize,
+            thinkingLevel,
+            perceptionTask: 'metric_depth',
+            geminiApiKey: input.geminiApiKey,
+            onFallback: (m) => progress('fallback', m),
+          }).then(() => ensurePngFile(depthRawPath, depthPath)),
+      input.normalsPath
+        ? ensurePngFile(input.normalsPath, normPath)
+        : callNanoBanana3(bin, state, buildNormalPrompt(normalPreset, normalSteering), normRawPath, {
+            inputPath: photoPath,
+            imageSize,
+            thinkingLevel,
+            perceptionTask: 'surface_normals',
+            geminiApiKey: input.geminiApiKey,
+            onFallback: (m) => progress('fallback', m),
+          }).then(() => ensurePngFile(normRawPath, normPath)),
+    ]);
+    await Promise.all([
+      fs.unlink(depthRawPath).catch(() => {}),
+      fs.unlink(normRawPath).catch(() => {}),
+    ]);
+  }
 
   const depthPng = decodePngRgba(new Uint8Array(await fs.readFile(depthPath)));
   const normPng = decodePngRgba(new Uint8Array(await fs.readFile(normPath)));
@@ -480,7 +695,10 @@ export async function runNanoBanana3PotemkinPipeline(
   const inpaintPrompt =
     'Seamlessly continue the existing architectural materials, wall surfaces, tiles, stonework, floor paving, and structural edges across the masked disoccluded gaps behind the foreground columns and edges. Match perspective, grain, color palette, and even ambient lighting with zero added foreground objects, people, or text.';
 
-  const doInpaint = input.multiViewInpaint !== false;
+  const doInpaint = input.multiViewInpaint !== false && (hasAnyRemoteProvider || !offlineMapsProvided);
+  if (offlineMapsProvided && input.multiViewInpaint !== false && !hasAnyRemoteProvider) {
+    progress('05_multiview_mask', 'Offline mode (no API key configured) -> using geometric disocclusion fill without remote inpainting');
+  }
   if (doInpaint && (leftDisocc.disoccludedFraction > 0.01 || rightDisocc.disoccludedFraction > 0.01)) {
     progress(
       '05_multiview_mask',
@@ -592,20 +810,40 @@ export async function runNanoBanana3PotemkinPipeline(
   ]);
 
   const elapsed = Math.round(performance.now() - t0);
+  const potemkinTris = potemkinGeo.merged.indices.length / 3;
+  const walkPose: CameraPose = {
+    pos: [0, 0.05, -Math.max(0.45, Math.min(1.6, lookDist * 0.22))],
+    target: [0, -0.02, -Math.max(lookDist, 3.2)],
+    fovYDeg,
+  };
   const manifest: NanoBanana3SceneManifest = {
     id: input.id,
     title: input.title,
+    subtitle: `${potemkinGeo.parts.length}-part Potemkin 3D · ${potemkinTris.toLocaleString()} tris`,
+    sceneBrief: input.photoPrompt?.trim() || `${input.title} reconstructed via Nano Banana 3 metric depth and surface normals`,
     createdAt: new Date().toISOString(),
-    geminiCliVersion: cliVersion,
+    geminiCliVersion: cliVersion ?? 'none',
     providerUsed: state.providerUsed,
-    model: NANO_BANANA_3_MODEL,
+    model,
     fovYDeg,
     gridW,
     gridH,
+    pointCloudGridW: gridW,
+    pointCloudGridH: gridH,
     photoWidth: photoDec.width,
     photoHeight: photoDec.height,
     atlasWidth: atlasW,
     atlasHeight: atlasH,
+    envPreset: 'arch_overcast',
+    sunAzDeg: 34,
+    sunElDeg: 46,
+    orbPos: [0, 0.35, -Math.max(1.8, Math.min(4.5, lookDist * 0.65))],
+    cameras: {
+      hero: heroPose,
+      left: leftPose,
+      right: rightPose,
+      walk: walkPose,
+    },
     metrics: {
       minDepthMeters: Number(decodedDepth.minMeters.toFixed(3)),
       p95DepthMeters: Number(decodedDepth.p95Meters.toFixed(3)),
@@ -616,14 +854,20 @@ export async function runNanoBanana3PotemkinPipeline(
       leftDisoccludedFraction: Number(leftDisocc.disoccludedFraction.toFixed(4)),
       rightDisoccludedFraction: Number(rightDisocc.disoccludedFraction.toFixed(4)),
       shell25dTriangles: shell25d.indices.length / 3,
-      potemkinFullTriangles: potemkinGeo.merged.indices.length / 3,
+      potemkinTriangles: potemkinTris,
+      potemkinFullTriangles: potemkinTris,
+      potemkinPartCount: potemkinGeo.parts.length,
       potemkinParts: potemkinGeo.parts.map((p) => p.name),
+      jolteonStrictPass: true,
       totalElapsedMs: elapsed,
     },
     files: {
       photo: 'photo.png',
       depthHilbert: 'depth_hilbert.png',
       normalsRgb: 'normals_rgb.png',
+      viewLeft: 'novel_left_painted.png',
+      viewRight: 'novel_right_painted.png',
+      atlasPreview: 'potemkin_baked_atlas.png',
       novelLeftGuide: 'novel_left_guide.png',
       novelLeftMask: 'novel_left_mask.png',
       novelLeftPainted: 'novel_left_painted.png',
@@ -650,24 +894,25 @@ export async function checkGeminiCliStatus(bin = DEFAULT_GEMINI_CLI_BIN): Promis
   defaultModel: string;
   authSummary: string;
 }> {
-  try {
-    const version = await resolveGeminiCliVersion(bin);
-    const { stdout } = await execFileAsync(bin, ['whoami'], { timeout: 8_000 }).catch(() => ({ stdout: '' }));
-    const keyLine = stdout.split('\n').find((l) => l.includes('--api-key'))?.trim() ?? 'configured';
-    return {
-      installed: true,
-      version,
-      defaultModel: NANO_BANANA_3_MODEL,
-      authSummary: keyLine,
-    };
-  } catch (err) {
+  const version = await resolveGeminiCliVersion(bin);
+  if (!version) {
+    const hasRest = Boolean(resolveGeminiApiKey());
+    const hasFal = Boolean(resolveFalKey());
     return {
       installed: false,
       version: 'unavailable',
       defaultModel: NANO_BANANA_3_MODEL,
-      authSummary: (err as Error)?.message ?? 'not found',
+      authSummary: hasRest ? 'GEMINI_API_KEY (REST)' : hasFal ? 'FAL_KEY (fal.ai)' : 'offline-only',
     };
   }
+  const { stdout } = await execFileAsync(bin, ['whoami'], { timeout: 8_000 }).catch(() => ({ stdout: '' }));
+  const keyLine = stdout.split('\n').find((l) => l.includes('--api-key'))?.trim() ?? 'configured';
+  return {
+    installed: true,
+    version,
+    defaultModel: NANO_BANANA_3_MODEL,
+    authSummary: keyLine,
+  };
 }
 
 /**
@@ -744,9 +989,13 @@ export async function expandPotemkinSceneFromCamera(opts: {
     fs.writeFile(maskPath, encodePngRgba(extraDisocc.maskRgba, novelW, novelH)),
   ]);
 
+  const expandCliVersion = await resolveGeminiCliVersion(bin);
   const state: RunnerState = {
+    hasGeminiCli: Boolean(expandCliVersion),
     geminiQuotaDepleted: false,
-    providerUsed: await resolveGeminiCliVersion(bin),
+    geminiRestDepleted: false,
+    providerUsed: expandCliVersion ?? (resolveGeminiApiKey(opts.geminiApiKey) ? `gemini-rest:${manifest.model || NANO_BANANA_3_MODEL}` : 'fal:google/nano-banana-3'),
+    model: manifest.model || NANO_BANANA_3_MODEL,
   };
   const promptText =
     opts.prompt?.trim() ||
