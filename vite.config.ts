@@ -266,6 +266,155 @@ function falProxy(): Plugin {
           fail(res, 400, (e as Error)?.message ?? 'dcc-sync failed');
         }
       });
+
+      // Nano Banana 3 (Gemini CLI v0.7.0) + Jolteon native renderer bridge for `/nanobanana3.html`
+      server.middlewares.use('/api/nanobanana3', async (req, res) => {
+        const subpath = (req.url ?? '').split('?')[0];
+        const publicBase = path.join(server.config.root, 'public', 'nanobanana3');
+
+        const refreshScenesJson = async () => {
+          const entries = await fs.readdir(publicBase, { withFileTypes: true }).catch(() => []);
+          const scenes: unknown[] = [];
+          for (const ent of entries) {
+            if (!ent.isDirectory() || ent.name === 'weights') continue;
+            try {
+              const m = JSON.parse(await fs.readFile(path.join(publicBase, ent.name, 'manifest.json'), 'utf8'));
+              scenes.push({ id: m.id, title: m.title, createdAt: m.createdAt, providerUsed: m.providerUsed, metrics: m.metrics });
+            } catch { /* ignore */ }
+          }
+          await fs.writeFile(path.join(publicBase, 'scenes.json'), JSON.stringify({ scenes }, null, 2));
+          return scenes;
+        };
+
+        if (req.method === 'GET' && (subpath === '/status' || subpath === '' || subpath === '/')) {
+          const { checkGeminiCliStatus } = await import('./src/nanobanana3/gemini-cli-runner.ts');
+          const cli = await checkGeminiCliStatus();
+          const scenes = await refreshScenesJson();
+          res.setHeader('content-type', 'application/json');
+          res.end(JSON.stringify({ ok: true, cli, scenes }));
+          return;
+        }
+
+        if (req.method === 'POST' && subpath === '/generate') {
+          try {
+            const payload = JSON.parse((await body(req)).toString('utf8') || '{}') as {
+              id?: string;
+              title?: string;
+              prompt?: string;
+              photoBase64?: string;
+              geminiApiKey?: string;
+              multiViewInpaint?: boolean;
+            };
+            const slug = (payload.id || payload.title || `nb3_${Date.now()}`)
+              .toLowerCase()
+              .replace(/[^a-z0-9_-]+/g, '_')
+              .replace(/^_+|_+$/g, '')
+              .slice(0, 40) || `nb3_${Date.now()}`;
+            const outDir = path.join(publicBase, slug);
+            const { runNanoBanana3PotemkinPipeline } = await import('./src/nanobanana3/gemini-cli-runner.ts');
+            const photoBytes = payload.photoBase64
+              ? new Uint8Array(Buffer.from(payload.photoBase64.replace(/^data:image\/\w+;base64,/, ''), 'base64'))
+              : undefined;
+
+            const manifest = await runNanoBanana3PotemkinPipeline({
+              id: slug,
+              title: payload.title?.trim() || slug.replace(/_/g, ' '),
+              outDir,
+              photoPngBytes: photoBytes,
+              photoPrompt: payload.prompt?.trim() || undefined,
+              geminiApiKey: payload.geminiApiKey?.trim() || undefined,
+              multiViewInpaint: payload.multiViewInpaint !== false,
+            });
+            await refreshScenesJson();
+            res.setHeader('content-type', 'application/json');
+            res.end(JSON.stringify({ ok: true, manifest }));
+          } catch (err) {
+            const msg = String((err as { stderr?: string; message?: string })?.stderr || (err as Error)?.message || err);
+            res.statusCode = /402|payment_required|prepayment/i.test(msg) ? 402 : 500;
+            res.setHeader('content-type', 'application/json');
+            res.end(JSON.stringify({ ok: false, error: msg }));
+          }
+          return;
+        }
+
+        if (req.method === 'POST' && subpath === '/expand') {
+          try {
+            const payload = JSON.parse((await body(req)).toString('utf8') || '{}') as {
+              sceneId: string;
+              pose: { pos: [number, number, number]; target: [number, number, number]; fovYDeg: number };
+              prompt?: string;
+              geminiApiKey?: string;
+            };
+            const safeId = (payload.sceneId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+            if (!safeId) return fail(res, 400, 'missing sceneId');
+            const sceneDir = path.join(publicBase, safeId);
+            const { expandPotemkinSceneFromCamera } = await import('./src/nanobanana3/gemini-cli-runner.ts');
+            const out = await expandPotemkinSceneFromCamera({
+              sceneDir,
+              pose: payload.pose,
+              prompt: payload.prompt,
+              geminiApiKey: payload.geminiApiKey?.trim() || undefined,
+            });
+            res.setHeader('content-type', 'application/json');
+            res.end(JSON.stringify({ ok: true, ...out }));
+          } catch (err) {
+            const msg = String((err as { stderr?: string; message?: string })?.stderr || (err as Error)?.message || err);
+            res.statusCode = /402|payment_required|prepayment/i.test(msg) ? 402 : 500;
+            res.setHeader('content-type', 'application/json');
+            res.end(JSON.stringify({ ok: false, error: msg }));
+          }
+          return;
+        }
+
+        if (req.method === 'POST' && subpath === '/jolteon') {
+          try {
+            const payload = JSON.parse((await body(req)).toString('utf8') || '{}') as {
+              sceneId: string;
+              pipeCode: string;
+              exportFormat?: 'png' | '4view';
+            };
+            const safeId = (payload.sceneId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+            const glbPath = path.join(publicBase, safeId, 'potemkin.glb');
+            await fs.access(glbPath);
+            const jolteonBin = process.env.JOLTEON_BIN || path.join(os.homedir(), 'conductor/jolteon/target/release/jolteon');
+            await fs.access(jolteonBin);
+
+            const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'jolt-nb3-'));
+            try {
+              const outPng = path.join(tmpDir, 'out.png');
+              const { execFile } = await import('node:child_process');
+              const { promisify } = await import('node:util');
+              const execFileAsync = promisify(execFile);
+
+              let stdout = '';
+              if (payload.exportFormat === '4view') {
+                const r = await execFileAsync(jolteonBin, ['render', glbPath, '--mode', 'fast', '--sheet', '4view', '--out', outPng], { timeout: 30_000 });
+                stdout = r.stdout;
+              } else {
+                const scriptPath = path.join(tmpDir, 'scene.jolt');
+                const fullScript = `hero_scene = import(${JSON.stringify(glbPath)})\n${payload.pipeCode}\n`;
+                await fs.writeFile(scriptPath, fullScript, 'utf8');
+                const r = await execFileAsync(jolteonBin, ['eval', scriptPath, '--backend', 'auto', '--out', outPng], { timeout: 30_000 }).catch(async (e: any) => {
+                  // Retry without strict exit failure if frame wrote or rerun with strict=false
+                  if (await fs.access(outPng).then(() => true).catch(() => false)) return { stdout: String(e.stdout || e.stderr || '') };
+                  throw e;
+                });
+                stdout = r.stdout;
+              }
+              const pngBuf = await fs.readFile(outPng);
+              res.setHeader('content-type', 'application/json');
+              res.end(JSON.stringify({ ok: true, summary: stdout.trim(), pngBase64: pngBuf.toString('base64') }));
+            } finally {
+              await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+            }
+          } catch (err) {
+            fail(res, 502, `jolteon native error: ${(err as Error)?.message ?? String(err)}`);
+          }
+          return;
+        }
+
+        fail(res, 404, 'unknown nanobanana3 endpoint');
+      });
     },
   };
 }
@@ -292,6 +441,10 @@ export default defineConfig(({ mode }) => {
       target: 'es2022',
       chunkSizeWarningLimit: 850,
       rolldownOptions: {
+        input: {
+          main: path.resolve(import.meta.dirname, 'index.html'),
+          nanobanana3: path.resolve(import.meta.dirname, 'nanobanana3.html'),
+        },
         output: {
           codeSplitting: {
             groups: [

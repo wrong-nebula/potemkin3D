@@ -22,7 +22,9 @@
     "cli": "node automation/cli.mjs",
     "mcp": "node automation/mcp.mjs",
     "test:automation": "vitest run test/automation.test.js",
-    "check:automation": "node scripts/check-automation.mjs"
+    "check:automation": "node scripts/check-automation.mjs",
+    "nanobanana3": "node --experimental-strip-types scripts/nanobanana3-cli.mjs",
+    "nanobanana3:bake": "node --experimental-strip-types scripts/bake-offline-showcase.ts"
   },
   "dependencies": {
     "@fal-ai/client": "^1.10.1",

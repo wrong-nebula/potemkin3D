@@ -680,6 +680,7 @@ export function mountUi(session: Session, mounts: StudioMounts, api?: StudioApi)
       el('span', { class: 'tb-sep' }),
       glbBtn.root,
       docsDialog,
+      el('a', { class: 'tb-link', href: '/nanobanana3.html' }, 'Nano Banana 3 ↗'),
       el('a', { class: 'tb-link', href: '/loft-walk.html' }, 'Viewer ↗'),
       mobileBtns,
     ),

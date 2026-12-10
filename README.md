@@ -22,6 +22,24 @@ Open **http://localhost:8080/** for the loft or **http://localhost:8080/luxor/**
 
 In Luxor, use **WASD** to walk, **Shift** to run, and click or drag to look. **1–5** select viewpoints. **P** toggles carved depth, **J** cavity shadows, **O** weathering, **U** sand and dust, **R** light shafts, and **I** (or **?**) opens the contextual **Field Notes & Provenance** drawer. The on-screen controls list the other effects.
 
+## Optional: Nano Banana 3 single-image → 3D workflow
+
+Alongside Potemkin's default geometry-first painting studio, this repo includes an **optional** single-image-to-3D pipeline using **Nano Banana 3** (`gemini-nano-banana-3`), showcased live at **[nanobanana3d.wrong.systems](https://nanobanana3d.wrong.systems)** (machine-readable agent guide at [`/llms.txt`](https://nanobanana3d.wrong.systems/llms.txt)):
+
+1. **First View (`01`)** — Generate a single 4:3 framing of the scene.
+2. **Metric Depth (`02`)** — Prompt Nano Banana 3 for pixel-aligned Hilbert-curve RGB metric depth (`src/nanobanana3/perception.ts`, Barron Power Transform `scale = 0.3, p = -3`).
+3. **Surface Normals (`03`)** — Prompt Nano Banana 3 for 9-anchor OpenGL camera-space surface normals on the same frame.
+4. **Point Cloud (`04`)** — Screened-Poisson normal-depth integration back-projected to metric 3D (`src/nanobanana3/reconstruct.ts`).
+5. **Potemkin 3D (`05`)** — Foreground/background disocclusion completion, 4K push-pull repaired PBR atlases (`scripts/repair-potemkin-atlas.mjs`), and live Three.js WebGPU rendering with [RADIANT 3-bounce GI](https://github.com/wrong-nebula/radiant), [Fast-SDF-AO](https://github.com/wrong-nebula/Fast-SDF-AO), planar mirrors, and early-out optical bokeh DoF.
+
+```sh
+npm run dev                  # open http://localhost:5178/nanobanana3.html (or click "Nano Banana 3 ↗" in Studio)
+npm run nanobanana3 -- --help
+npx vitest run test/nanobanana3.test.ts
+```
+
+`'nano-banana-3'` is also available as an optional model in `src/providers/models.ts` without changing Potemkin's default workflow or entry point.
+
 ## CLI, MCP and tutorial
 
 The project includes a JSON/ANSI CLI (`--json`, `--ansi`, `--markdown`) and a stdio MCP server for agents. Both expose the same validated schemas, persistent background jobs, streaming Markdown + Pele Mermaid reports (`potemkin report`, `potemkin docs`), cancellation, artifact manifests, live Blender/Unreal MCP push (`dcc-sync` / `potemkin_dcc_sync`), and a budgeted **Planner → Actor → Critic** session loop (`agent-plan` → `agent-approve` → `agent-act`) with human spend gating, 3DGS outlier-view detection, episodic run traces and cross-session repair memory. Scene inspection, camera planning, screenshots, painting, consolidation, UV refinement, material maps, validation and PNG/KTX2 GLB export are available without browser clicking.

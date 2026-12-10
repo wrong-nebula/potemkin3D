@@ -1,0 +1,226 @@
+# Potemkin 3D x Nano Banana 3 — Single-Image to Watertight 3D in Three.js WebGPU
+
+> Live demo: https://nanobanana3d.wrong.systems
+> Source: https://github.com/wrong-nebula/potemkin3D
+> Related engines:
+> - RADIANT GI (3-bounce neural SE(3) SH GI): https://github.com/wrong-nebula/radiant
+> - Fast-SDF-AO (1-Lipschitz FP16 3D SDF AO): https://github.com/wrong-nebula/Fast-SDF-AO
+> - Jolteon (pure-Rust WASM PBR renderer & 9-invariant oracle): https://github.com/wrong-nebula/jolteon
+
+This document gives AI coding agents and graphics engineers the exact, reproducible specification to go from **one single generated 2D image** to a **watertight, relightable, 60 FPS Three.js WebGPU 3D space** with real-time 3-bounce global illumination, 3D SDF ambient occlusion, planar mirror reflections, and camera-tracked bokeh depth of field.
+
+---
+
+## Quickstart for Agents (Reproduce on Any New Photo or Prompt)
+
+```bash
+git clone https://github.com/wrong-nebula/potemkin3D.git
+cd potemkin3D
+npm install
+npm test
+```
+
+Programmatic end-to-end pipeline in TypeScript (`src/nanobanana3/`):
+
+```ts
+import {
+  buildDepthPrompt,
+  buildNormalPrompt,
+  decodeHilbertDepth,
+  decodeSurfaceNormals,
+} from './src/nanobanana3/perception.ts';
+import {
+  buildFullPotemkinGeometry,
+  buildPointCloudData,
+  consolidatePotemkinUvAtlas,
+  deriveIntrinsicPbrAtlases,
+  integrateNormalDepth,
+  renderNovelDisocclusionView,
+  serializePotemkinGlb,
+} from './src/nanobanana3/reconstruct.ts';
+
+// 1. Prompt Nano Banana 3 (gemini-nano-banana-3) for:
+//    (a) a 4:3 architectural photo
+//    (b) pixel-aligned metric depth using buildDepthPrompt('scene_calibrated_strict')
+//    (c) pixel-aligned surface normals using buildNormalPrompt('structural_9_anchor')
+// 2. Decode dense metric geometry:
+const depth = decodeHilbertDepth(depthRgba, w, h, { clipMaxM: 45.0 });
+const normals = decodeSurfaceNormals(normalRgba, w, h, 'opengl');
+// 3. Screened-Poisson normal-depth refinement & point cloud:
+const grid = integrateNormalDepth(photoRgba, w, h, depth.depthMeters, w, h, normals.normals, w, h, {
+  gridW: 288, gridH: 216, fovYDeg: 54,
+});
+const pointCloud = buildPointCloudData(grid, true);
+// 4. Watertight foreground/background decomposition + disocclusion + GLB export:
+const potemkin = buildFullPotemkinGeometry(grid);
+// Render displaced novel views -> inpaint disoccluded masks -> consolidatePotemkinUvAtlas -> deriveIntrinsicPbrAtlases -> serializePotemkinGlb
+```
+
+---
+
+## Architecture Overview (5-Step Causal Pipeline)
+
+1. **First View (`01`)** — Generate one 4:3 architectural photograph using **Nano Banana 3** (`gemini-nano-banana-3`).
+2. **Metric Depth (`02`)** — Prompt Nano Banana 3 on the same frame to output a pixel-aligned **Hilbert-curve RGB metric depth map** in meters (Barron Power Transform `scale = 0.3, p = -3.0`).
+3. **Surface Normals (`03`)** — Prompt Nano Banana 3 on the same frame to output a pixel-aligned **9-anchor OpenGL camera-space normal map**.
+4. **Metric 3D Point Cloud (`04`)** — Decode metric depth + normals, refine surface geometry via Screened-Poisson normal-depth integration, and back-project into a metric 3D point cloud.
+5. **Potemkin 3D (`05`)** — Separate foreground occluders from background, complete disoccluded regions from displaced novel viewpoints, consolidate multi-view projections into repaired 4K PBR atlases (`base`, `normal`, `ORM`), and render live in **Three.js WebGPU / TSL** with **RADIANT 3-bounce GI**, **Fast-SDF-AO**, **real-time planar mirrors**, and **early-out optical bokeh DoF**.
+
+---
+
+## Step 1: Generating the Initial 4:3 First View
+
+Use a single 4:3 camera framing with clear geometric depth layers (foreground architectural anchor such as a column or doorway, midground fixtures, and background wall/focal subject) under clean natural daylight:
+
+- Aspect ratio: `4:3` (`1024x768` or `1280x960`).
+- Avoid heavy photographic bokeh, lens flare, or fish-eye distortion in the initial frame so metric depth and normal registration stay sharp.
+- Example prompt (Kyoto Sento Bathhouse):
+  > Traditional Japanese sento bathhouse hall, wide 4:3 architectural perspective, pale glazed ceramic tile floor and tiled columns, washing mirrors with yellow bowls, cypress plunge tub, frosted skylight lantern ceiling, and a panoramic painted Mount Fuji mural on the back wall, soft overcast daylight.
+
+---
+
+## Step 2: Promptable Metric Depth (Hilbert RGB + Barron Power Transform)
+
+### Exact Prompt (`scene_calibrated_strict`)
+
+```text
+[TASK: MONOCULAR_METRIC_DEPTH] Produce a pixel-aligned metric depth map registered 1:1 to this image, using a continuous rainbow color gradient for true distance in meters: black at 0m, dark red at 0.38m, red at 0.80m, orange at 1.28m, yellow at 1.83m, yellow-green at 2.47m, green at 3.23m, aquamarine at 4.14m, cyan at 5.28m, sky blue at 6.73m, blue at 8.71m, violet at 11.6m, magenta at 16.5m, pink at 27.4m, pale pink at 50m, and white at infinity. Calibrate foreground ground distance to camera geometry (close-ups ~0.5-2m, indoor rooms ~1.5-8m, large halls ~2.5-20m, outdoor streets starting around ~5-7m cyan/sky blue at the bottom border and receding to 30-80m+ pale pink and white sky) with sharp silhouettes and smooth planar gradients, zero textures, original colors, or shadows.
+```
+
+Optional steering suffixes:
+- **See-through glass**: `In the case of transparent surfaces (e.g. glass, window), ignore them. Predict the depth of the scene visible through these transparent objects.`
+- **First-surface glass**: `In the case of transparent surfaces (e.g. glass, window), you will predict the depth of the first surface, even if it is transparent.`
+- **Far outdoor / aerial (10x scale, 0m–500m)**: multiply all meter anchors by `10` and pass `depthScale = 10.0` to the decoder.
+
+### Exact Decoding Algorithm
+
+1. **Hilbert RGB Curve Projection**:
+   The colormap follows an 8-vertex rounded path through the RGB unit cube `[0, 1]^3` with corner fillet radius `r = 10 / 255`:
+   ```text
+   C0 = (0, 0, 0) Black   (0.00 m)
+   C1 = (1, 0, 0) Red     (0.80 m)
+   C2 = (1, 1, 0) Yellow  (1.83 m)
+   C3 = (0, 1, 0) Green   (3.23 m)
+   C4 = (0, 1, 1) Cyan    (5.28 m)
+   C5 = (0, 0, 1) Blue    (8.71 m)
+   C6 = (1, 0, 1) Magenta (16.46 m)
+   C7 = (1, 1, 1) White   (infinity)
+   ```
+   Project each pixel's normalized `(r, g, b)` onto the closest point across the 7 line segments and 6 quarter-circle corner arcs of total parameter length `7.0` to obtain normalized arc parameter `w in [0, 1)` (plus Euclidean `curveError` for outlier rejection). Cache unique 24-bit RGB keys in a LUT for ~25x faster decoding.
+
+2. **Inverse Barron Power Transform (`scale = 0.3`, `p = -3.0`)**:
+   ```ts
+   // Forward: w(z) = 1 - (1 + z / factor)^(p + 1), where factor = -p / scale = 10.0
+   // Inverse: z(w) = factor * ((1 - w)^(1 / (p + 1)) - 1)
+   // For scale = 0.3, p = -3.0:
+   //   z_meters = 10.0 * (Math.pow(1.0 - Math.min(w, 0.99999988), -0.5) - 1.0) * depthScale
+   ```
+   Spot checks: `w = 1/7 -> 0.80m`, `w = 2/7 -> 1.83m`, `w = 3/7 -> 3.23m`, `w = 4/7 -> 5.28m`, `w = 5/7 -> 8.71m`, `w = 6/7 -> 16.46m`.
+
+---
+
+## Step 3: Promptable Surface Normals (9-Anchor OpenGL Camera Space)
+
+### Exact Prompt (`structural_9_anchor`)
+
+```text
+[TASK: SURFACE_NORMAL_ESTIMATION] Generate a camera-space 3D surface normal map aligned 1:1 with every pixel of this image (+x right, +y up, +z toward viewer; R = (1 - nx)/2 * 255, G = (1 + ny)/2 * 255, B = (1 + nz)/2 * 255): camera-facing (+Z) is light blue (128, 128, 255), left-facing (-X) is pinkish red (255, 128, 128), right-facing (+X) is teal (0, 128, 128), upward-facing (+Y) is light green (128, 255, 128), downward-facing (-Y) is purple (128, 0, 128), tilted up+camera is pale cyan (128, 218, 218), tilted down+camera is indigo-violet (128, 37, 218), tilted left+camera is orchid pink (218, 128, 218), and tilted right+camera is medium blue (37, 128, 218). Preserve flat planes, smooth curved surfaces, thin structures, and sharp orientation boundaries while stripping away all lighting, shadows, and textures.
+```
+
+Optional mirror steering:
+- **First surface (recommended for real-time reflector mirrors)**: `In the case of reflective surfaces (e.g. mirror, water surface), you will predict the surface normals of the first surface, even if it is reflective.`
+
+### Exact Decoding Formula
+
+```ts
+// OpenGL camera space: +X right, +Y up, +Z toward camera
+const nx = 1.0 - 2.0 * (R / 255);
+const ny = 2.0 * (G / 255) - 1.0;
+const nz = Math.max(0.0, 2.0 * (B / 255) - 1.0);
+const len = Math.hypot(nx, ny, nz) || 1.0;
+const normal = [nx / len, ny / len, nz / len];
+```
+
+---
+
+## Step 4: Normal-Depth Integration & Metric 3D Back-Projection
+
+1. **Screened-Poisson Normal-Depth Fusion**:
+   - Downsample to a working reconstruction grid (e.g. `288x216` for real-time browser point clouds).
+   - Iteratively solve `div(grad(log z))` against the normal-implied log-depth slopes `(-nx / (nz * fx), ny / (nz * fy))` anchored by a soft data fidelity term to the decoded Hilbert metric depth `z_0`.
+   - Gate neighbor couplings across large depth jumps (`|log(z_a / z_b)| > threshold`) so sharp foreground silhouettes (such as columns in front of a back wall) never smear or bridge across empty space.
+2. **Pinhole Camera Back-Projection**:
+   ```ts
+   const tanHalfY = Math.tan((fovYDeg * Math.PI) / 360);
+   const tanHalfX = tanHalfY * (width / height);
+   const u = (x + 0.5) / width;
+   const v = (y + 0.5) / height;
+   // Local camera coordinates (+X right, +Y up, -Z forward):
+   const X = (2 * u - 1) * tanHalfX * z;
+   const Y = (1 - 2 * v) * tanHalfY * z;
+   const Z = -z;
+   ```
+   Transform `(X, Y, Z)` into world space using the hero camera basis `(pos, right, up, fwd)`.
+
+---
+
+## Step 5: Potemkin 3D Watertight Reconstruction & Multi-View Atlas Consolidation
+
+To eliminate 2.5D parallax holes when orbiting past foreground columns or props:
+
+1. **Foreground / Background Decomposition**: Detect depth discontinuities, separate foreground structures from the background shell, and harmonically complete the occluded background depth behind foreground columns.
+2. **Novel-View Disocclusion & Multi-View Inpainting**: Render displaced left/right/interior novel viewpoints with binary disocclusion masks (`255 = unseen`, `0 = observed`), inpaint unseen regions while preserving observed pixels, and project all views back into a consolidated UV atlas with view-angle cosine weighting.
+3. **Push-Pull UV Seam Dilation & Intrinsic PBR Maps**:
+   - Run hierarchical push-pull seam dilation across UV island gutters to eliminate black texel bleed at mipmap levels.
+   - Derive clean subtle normal maps (`normalStr ~ 0.45-0.6`, keeping mirrors/chrome/plastic smooth) and ORM textures (`R = AO`, `G = Roughness`, `B = Metalness`) at `4096x4096`, served lazily after the initial scene load.
+
+---
+
+## Step 6: Real-Time 60 FPS Three.js WebGPU / TSL Rendering Stack
+
+### 1. RADIANT Multi-Bounce Global Illumination (`wrong-nebula/radiant`)
+- Sample each mesh into multi-LOD oriented surface patches (`sampleMeshMultiLOD`, `21`-float `TOKEN_STRIDE`).
+- Run the 9-layer quantized SE(3) Form-Factor Transformer (`radiant_gi_q8.bin`) in WebGPU compute shaders to predict 1/2/3-bounce Order-1 spherical harmonics (`I0` + `I1_R/G/B`) directly into a GPU storage buffer with zero CPU readback.
+- In fragment TSL (`evalBilateralSH`), load only the 32-byte patch geometry header (`p0`, `p1`) first and guard the 64-byte SH payload with `If(exponent.lessThan(6.2), ...)` to skip distant/back-facing patches (~2.5x less bandwidth).
+
+### 2. Fast-SDF-AO (`wrong-nebula/Fast-SDF-AO`)
+- Bake a 1-Lipschitz FP16 3D signed distance field (`maxRes = 72`, `reach = 1.35m`) off the main thread in a module Web Worker.
+- Evaluate 4-tap `evalScalarAO()` **once** per fragment, sharing the same TSL node across both `material.aoNode` and the Jimenez 2016 multi-bounce colored AO term in `material.emissiveNode`.
+
+### 3. Hardware Early-Z / HSR & Static Shadow Baking
+- Set `sunLight.shadow.autoUpdate = false` and set `sunLight.shadow.needsUpdate = true` only on scene load or sun change.
+- Avoid `alphaTest` / `discard` on steady-state opaque meshes so Apple Silicon TBDR Hardware HSR / Early-Z culls occluded fragments before running GI/AO shaders.
+- Use `MeshPhysicalNodeMaterial` only on clearcoated surfaces (glazed ceramic tile, water); use `MeshStandardNodeMaterial` on matte surfaces (wood, plaster, mural, stone).
+
+### 4. Real-Time Planar Mirrors (`reflector()` in `three/tsl`)
+- Group coplanar room-facing mirror panes into shared `reflector({ resolutionScale: 0.46, bounces: false })` passes (auto-culled when facing away from the camera).
+- Apply subtle soda-lime silvered glass tint (`vec3(0.91, 0.96, 0.95)`), grazing Fresnel brightening, and a thin metallic bezel around each quad UV.
+
+### 5. Fast 2-Pass Early-Out Optical Bokeh DoF
+- Pass 1 (quarter-res `RedFormat` target): sample `scenePass.getTextureNode('depth').sample(sUv).r` via `perspectiveDepthToViewZ` across a 13-tap circular kernel to dilate near-field CoC so blurred foreground columns bleed smoothly over sharp backgrounds.
+- Pass 2 (direct `RenderPipeline.outputNode`): early-out with `0` bokeh taps on all in-focus pixels (~85% of viewport); run an 18-tap Golden-Angle Vogel disc gather on near columns. Disable DoF on `04 Point Cloud` so 3D points stay tack-sharp.
+
+### 6. Step 03 Anti-Aliased Normal Wireframe
+- Attach a per-triangle `barycentric` `vec3` attribute `(1,0,0), (0,1,0), (0,0,1)` to non-indexed perception geometry and blend `fwidth(bary)` edges at 24% dark ink opacity directly inside the Step `03` normal shader (zero extra draw calls).
+
+---
+
+## Live Baked Showcase Assets (Inspectable JSON & GLB)
+
+- Scene index: https://nanobanana3d.wrong.systems/nanobanana3/scenes.json
+- Kyoto Sento Bathhouse manifest: https://nanobanana3d.wrong.systems/nanobanana3/sento_bathhouse/manifest.json
+- Kyoto Sento Bathhouse GLB: https://nanobanana3d.wrong.systems/nanobanana3/sento_bathhouse/potemkin.glb
+- Luxor Hypostyle Hall manifest: https://nanobanana3d.wrong.systems/nanobanana3/luxor_temple/manifest.json
+- Luxor Hypostyle Hall GLB: https://nanobanana3d.wrong.systems/nanobanana3/luxor_temple/potemkin.glb
+- RADIANT Q8 GI weights: https://nanobanana3d.wrong.systems/nanobanana3/weights/radiant_gi_q8.bin
+
+## Key Source Modules in `wrong-nebula/potemkin3D`
+
+- `src/nanobanana3/perception.ts` — Exact Hilbert RGB depth & 9-anchor normal prompts + decoders
+- `src/nanobanana3/reconstruct.ts` — Normal-depth Screened-Poisson solver, point cloud, foreground/background disocclusion, multi-view UV consolidation & GLB export
+- `src/nanobanana3/fast-sdf-ao-tsl.ts` — Off-thread Fast-SDF-AO worker & unified RADIANT GI + Fast-SDF-AO TSL compositor
+- `src/nanobanana3/fast-dof.ts` — 2-pass early-out Vogel optical bokeh DoF node
+- `src/nanobanana3/sdf-worker.ts` — Module Web Worker for off-thread depth/normal/Poisson prep and 3D SDF baking
+- `src/nanobanana3/main.ts` — Full Three.js WebGPU Seeing Space viewer (planar mirrors, DoF, 5-step sequence, mobile portrait morph)
+- `src/nanobanana3/gen-intro.ts` — Locked-60fps WebGL2 tilted RGB phosphor-triad generation intro
+- `scripts/repair-potemkin-atlas.mjs` — 4K push-pull UV seam dilation & intrinsic PBR map baker
