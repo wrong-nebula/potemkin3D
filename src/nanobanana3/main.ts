@@ -1016,6 +1016,8 @@ class PotemkinSeeingSpace {
 
   private async populateBakedScenes(): Promise<void> {
     const sel = document.getElementById('scene-select') as HTMLSelectElement;
+    const requestedScene = new URLSearchParams(window.location.search).get('scene')?.trim();
+    if (requestedScene) this.activeSceneId = requestedScene;
     try {
       const res = await fetch(`${BASE_URL}nanobanana3/scenes.json`);
       if (res.ok) {
@@ -1028,7 +1030,12 @@ class PotemkinSeeingSpace {
             opt.textContent = s.title;
             sel.appendChild(opt);
           }
-          if (!data.scenes.some((s) => s.id === this.activeSceneId)) {
+          if (requestedScene && !data.scenes.some((s) => s.id === requestedScene)) {
+            const opt = document.createElement('option');
+            opt.value = requestedScene;
+            opt.textContent = requestedScene;
+            sel.appendChild(opt);
+          } else if (!data.scenes.some((s) => s.id === this.activeSceneId)) {
             this.activeSceneId = data.scenes[0].id;
           }
           sel.value = this.activeSceneId;
@@ -1059,6 +1066,70 @@ class PotemkinSeeingSpace {
     if (!this.genIntro?.isOpaqueCover) this.pulseViewportBlur();
   }
 
+  private normalizeManifest(sceneId: string, raw: Record<string, unknown>): BakedShowcaseManifest {
+    const fov = typeof raw.fovYDeg === 'number' ? raw.fovYDeg : 52;
+    const rawMetrics = (raw.metrics ?? {}) as Record<string, unknown>;
+    const rawFiles = (raw.files ?? {}) as Record<string, unknown>;
+    const rawCams = (raw.cameras ?? {}) as Partial<Record<CamPresetId, CameraViewPreset>>;
+    const p95 = typeof rawMetrics.p95DepthMeters === 'number' ? rawMetrics.p95DepthMeters : 8.0;
+    const lookDist = Math.max(2.6, Math.min(8.0, p95 * 0.55));
+    const bx = Math.max(0.32, Math.min(0.85, lookDist * 0.14));
+    const hero: CameraViewPreset = rawCams.hero ?? { pos: [0, 0, 0], target: [0, 0, -lookDist], fovYDeg: fov };
+    const cameras: Record<CamPresetId, CameraViewPreset> = {
+      hero,
+      left: rawCams.left ?? { pos: [-bx, 0.04, -bx * 0.35], target: [0.05, -0.02, -lookDist], fovYDeg: fov + 4 },
+      right: rawCams.right ?? { pos: [bx, 0.04, -bx * 0.35], target: [-0.05, -0.02, -lookDist], fovYDeg: fov + 4 },
+      walk: rawCams.walk ?? { pos: [0, 0.05, -Math.max(0.45, lookDist * 0.22)], target: [0, -0.02, -lookDist], fovYDeg: fov },
+    };
+    const partsRaw = rawMetrics.potemkinParts;
+    const potemkinParts = Array.isArray(partsRaw)
+      ? partsRaw.length
+      : typeof rawMetrics.potemkinPartCount === 'number'
+        ? rawMetrics.potemkinPartCount
+        : typeof partsRaw === 'number'
+          ? partsRaw
+          : 1;
+    const title = typeof raw.title === 'string' && raw.title ? raw.title : sceneId;
+    return {
+      id: typeof raw.id === 'string' && raw.id ? raw.id : sceneId,
+      title,
+      subtitle: typeof raw.subtitle === 'string' ? raw.subtitle : 'Nano Banana 3 · Potemkin 3D',
+      sceneBrief: typeof raw.sceneBrief === 'string' && raw.sceneBrief ? raw.sceneBrief : title,
+      createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : new Date().toISOString(),
+      fovYDeg: fov,
+      pointCloudGridW: Number(raw.pointCloudGridW ?? raw.gridW ?? 288),
+      pointCloudGridH: Number(raw.pointCloudGridH ?? raw.gridH ?? 216),
+      photoWidth: Number(raw.photoWidth ?? 1024),
+      photoHeight: Number(raw.photoHeight ?? 768),
+      envPreset: (raw.envPreset as BakedShowcaseManifest['envPreset']) ?? 'arch_overcast',
+      sunAzDeg: typeof raw.sunAzDeg === 'number' ? raw.sunAzDeg : 34,
+      sunElDeg: typeof raw.sunElDeg === 'number' ? raw.sunElDeg : 46,
+      orbPos: Array.isArray(raw.orbPos) && raw.orbPos.length === 3
+        ? (raw.orbPos as [number, number, number])
+        : [0, 0.35, -Math.max(1.8, Math.min(4.5, lookDist * 0.65))],
+      cameras,
+      metrics: {
+        minDepthMeters: Number(rawMetrics.minDepthMeters ?? 0.5),
+        p95DepthMeters: p95,
+        maxDepthMeters: Number(rawMetrics.maxDepthMeters ?? p95 * 1.4),
+        normalUnitFrac: Number(rawMetrics.normalUnitFrac ?? 1),
+        potemkinTriangles: Number(rawMetrics.potemkinTriangles ?? rawMetrics.potemkinFullTriangles ?? 0),
+        potemkinParts,
+        jolteonStrictPass: Boolean(rawMetrics.jolteonStrictPass ?? true),
+        totalElapsedMs: Number(rawMetrics.totalElapsedMs ?? 0),
+      },
+      files: {
+        photo: String(rawFiles.photo ?? 'photo.png'),
+        depthHilbert: String(rawFiles.depthHilbert ?? 'depth_hilbert.png'),
+        normalsRgb: String(rawFiles.normalsRgb ?? 'normals_rgb.png'),
+        viewLeft: String(rawFiles.viewLeft ?? rawFiles.novelLeftPainted ?? 'novel_left_painted.png'),
+        viewRight: String(rawFiles.viewRight ?? rawFiles.novelRightPainted ?? 'novel_right_painted.png'),
+        atlasPreview: String(rawFiles.atlasPreview ?? rawFiles.bakedAtlas ?? 'potemkin_baked_atlas.png'),
+        potemkinGlb: String(rawFiles.potemkinGlb ?? 'potemkin.glb'),
+      },
+    };
+  }
+
   /** Critical path: only the manifest + generated first-view photo are needed to start the intro. */
   private async loadSceneCritical(sceneId: string): Promise<SceneCriticalAssets> {
     const token = ++this.loadToken;
@@ -1070,7 +1141,7 @@ class PotemkinSeeingSpace {
 
     const manifestRes = await fetch(`${base}/manifest.json`);
     if (!manifestRes.ok) throw new Error(`Missing baked manifest for '${sceneId}'`);
-    const manifest = (await manifestRes.json()) as BakedShowcaseManifest;
+    const manifest = this.normalizeManifest(sceneId, (await manifestRes.json()) as Record<string, unknown>);
 
     // Kick off raw network fetches off-thread now; only decode the photo to start the intro immediately.
     const depthBlobP = fetch(`${base}/${manifest.files.depthHilbert}`).then((r) => r.blob());

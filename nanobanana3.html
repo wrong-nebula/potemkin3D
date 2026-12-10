@@ -9,7 +9,9 @@
       content="Potemkin 3D x Nano Banana 3 Seeing Space: from a single generated view to watertight relightable 3D with RADIANT multi-bounce GI, Fast-SDF-AO, planar mirrors, and depth of field."
     />
     <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%2315171c'/><text x='16' y='21' text-anchor='middle' font-family='monospace' font-size='12.5' font-weight='bold' fill='%23f2f4f8'>P3</text></svg>" />
-    <link rel="alternate" type="text/plain" href="/llms.txt" title="Agent & LLM Technique Specification" />
+    <meta name="llms-txt" content="https://nanobanana3d.wrong.systems/llms.txt" />
+    <link rel="alternate" type="text/markdown" href="/llms.txt" title="Agent & LLM Technique Specification" />
+    <link rel="alternate" type="text/plain" href="/llms.txt" title="Agent & LLM Technique Specification (plain text)" />
     <script type="application/ld+json">
       {
         "@context": "https://schema.org",
@@ -360,6 +362,7 @@
           <li><strong>04 Point Cloud</strong> — Screened-Poisson normal-depth integration back-projected to metric 3D points.</li>
           <li><strong>05 Potemkin 3D</strong> — Watertight multi-view 3D mesh with 4K repaired PBR atlases, RADIANT 3-bounce GI, Fast-SDF-AO, live planar mirrors, and optical bokeh DoF.</li>
         </ol>
+        <p><strong>Quickstart CLI:</strong> <code>git clone https://github.com/wrong-nebula/potemkin3D.git &amp;&amp; cd potemkin3D &amp;&amp; npm install</code>, then run <code>GEMINI_API_KEY=... npm run nanobanana3 -- --prompt "&lt;4:3 scene&gt;" --id my_scene</code> or offline <code>npm run nanobanana3 -- --photo photo.png --depth depth_hilbert.png --normals normals_rgb.png --id my_scene --no-inpaint</code>.</p>
         <p>Source repositories: <a href="https://github.com/wrong-nebula/potemkin3D">potemkin3D</a> · <a href="https://github.com/wrong-nebula/radiant">radiant</a> · <a href="https://github.com/wrong-nebula/Fast-SDF-AO">Fast-SDF-AO</a> · <a href="https://github.com/wrong-nebula">github.com/wrong-nebula</a></p>
       </article>
     </noscript>

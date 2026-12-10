@@ -11,7 +11,7 @@ interface Env {
 }
 
 const AGENT_UA_RE =
-  /ClaudeBot|Claude-Web|Anthropic|GPTBot|ChatGPT-User|OAI-SearchBot|PerplexityBot|Google-Extended|CCBot|ExaBot|Firecrawl|Jina|curl\/|wget\/|python-requests|httpx|axios|undici|node-fetch|Go-http-client/i;
+  /ClaudeBot|Claude-Web|Claude-User|Anthropic|GPTBot|ChatGPT-User|OAI-SearchBot|OpenAI|PerplexityBot|Google-Extended|Gemini|Cursor|Codex|Aider|Cline|Windsurf|Manus|Devin|CCBot|ExaBot|Firecrawl|Jina|curl\/|wget\/|python-requests|Python-urllib|httpx|aiohttp|axios|undici|node-fetch|got\/|Go-http-client|reqwest|Bun\/|Deno\//i;
 
 function prefersMarkdownOrAgent(req: Request): boolean {
   const accept = (req.headers.get('accept') || '').toLowerCase();

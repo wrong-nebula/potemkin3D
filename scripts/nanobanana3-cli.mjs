@@ -27,6 +27,13 @@ export const PRESET_SCENES = {
   },
 };
 
+function parseSizePair(spec) {
+  if (!spec) return undefined;
+  const m = String(spec).match(/^(\d+)x(\d+)$/i);
+  if (!m) throw new Error(`Invalid size '${spec}', expected WxH (e.g. 288x216)`);
+  return [Number(m[1]), Number(m[2])];
+}
+
 function parseArgs(argv) {
   const out = {};
   for (let i = 0; i < argv.length; i++) {
@@ -36,9 +43,16 @@ function parseArgs(argv) {
     else if (a === '--id') out.id = argv[++i];
     else if (a === '--title') out.title = argv[++i];
     else if (a === '--photo') out.photo = argv[++i];
+    else if (a === '--depth') out.depth = argv[++i];
+    else if (a === '--normals') out.normals = argv[++i];
     else if (a === '--prompt') out.prompt = argv[++i];
+    else if (a === '--model') out.model = argv[++i];
+    else if (a === '--fov') out.fovYDeg = Number(argv[++i]);
+    else if (a === '--grid') out.grid = parseSizePair(argv[++i]);
+    else if (a === '--atlas') out.atlas = parseSizePair(argv[++i]);
     else if (a === '--out-dir') out.outDir = argv[++i];
     else if (a === '--no-inpaint') out.multiViewInpaint = false;
+    else if (a === '--no-index') out.noIndex = true;
   }
   return out;
 }
@@ -54,6 +68,7 @@ async function updateScenesIndex(publicBaseDir) {
       scenes.push({
         id: m.id,
         title: m.title,
+        subtitle: m.subtitle,
         createdAt: m.createdAt,
         metrics: m.metrics,
       });
@@ -68,11 +83,38 @@ async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.help) {
     console.log([
-      'Potemkin 3D × Nano Banana 3 (gemini-api v0.7.0) CLI',
+      'Potemkin 3D x Nano Banana 3 CLI (optional workflow)',
+      '',
       'Usage:',
-      '  npm run nanobanana3 -- --prompt "<first-view scene prompt>" --id my_scene --title "My Scene"',
-      '  npm run nanobanana3 -- --photo ./input.png --id my_photo_scene',
+      '  # 1) Text prompt -> 4:3 first view -> depth + normals -> watertight Potemkin 3D GLB',
+      '  GEMINI_API_KEY=... npm run nanobanana3 -- --prompt "<4:3 architectural scene>" --id my_scene --title "My Scene"',
+      '',
+      '  # 2) Existing photo -> Nano Banana 3 depth + normals -> Potemkin 3D GLB',
+      '  GEMINI_API_KEY=... npm run nanobanana3 -- --photo ./photo.png --id my_photo_scene',
+      '',
+      '  # 3) 100% offline with pre-generated Nano Banana 3 maps (zero API keys required)',
+      '  npm run nanobanana3 -- --photo ./photo.png --depth ./depth_hilbert.png --normals ./normals_rgb.png --id my_scene --no-inpaint',
+      '',
+      '  # 4) Built-in preset prompts',
       '  npm run nanobanana3 -- --preset subway_platform|temple_gate|all',
+      '',
+      'Options:',
+      '  --id <slug>           Scene directory/manifest ID (default: custom_scene)',
+      '  --title <text>        Human-readable scene title',
+      '  --prompt <text>       Text prompt to synthesize the initial 4:3 view',
+      '  --photo <path>        Existing input photograph (PNG natively; JPEG/WebP requires ffmpeg)',
+      '  --depth <path>        Pre-generated Hilbert RGB metric depth PNG (offline mode)',
+      '  --normals <path>      Pre-generated 9-anchor OpenGL normal map PNG (offline mode)',
+      '  --fov <deg>           Vertical camera FoV in degrees (default: 52)',
+      '  --grid <WxH>          Normal-depth integration grid (default: 288x216)',
+      '  --atlas <WxH>         Consolidated UV atlas size (default: 1536x768)',
+      '  --model <id>          Gemini image model (default: gemini-nano-banana-3)',
+      '  --out-dir <dir>       Custom output directory (defaults to public/nanobanana3/<id>)',
+      '  --no-inpaint          Skip remote novel-view mask inpainting',
+      '  --no-index            Do not update public/nanobanana3/scenes.json',
+      '',
+      'Providers (auto-selected): GEMINI_API_KEY (direct REST), gemini-api CLI, FAL_KEY (fal.ai), or offline maps.',
+      'Preview in viewer: npm run dev -> http://localhost:5178/nanobanana3.html?scene=<id>',
     ].join('\n'));
     return;
   }
@@ -88,28 +130,42 @@ async function main() {
               id: args.id || 'custom_scene',
               title: args.title || args.id || 'Custom Scene',
               photoPath: args.photo ? path.resolve(args.photo) : undefined,
+              depthPath: args.depth ? path.resolve(args.depth) : undefined,
+              normalsPath: args.normals ? path.resolve(args.normals) : undefined,
               photoPrompt: args.prompt,
             },
           ];
 
+  let wroteInsidePublic = false;
   for (const t of targets) {
     if (!t) throw new Error(`Unknown preset '${args.preset}'`);
     const outDir = args.outDir ? path.resolve(args.outDir) : path.join(publicBase, t.id);
+    if (outDir.startsWith(publicBase + path.sep)) wroteInsidePublic = true;
     const manifest = await runNanoBanana3PotemkinPipeline({
       id: t.id,
       title: t.title,
       outDir,
       photoPath: t.photoPath,
+      depthPath: t.depthPath,
+      normalsPath: t.normalsPath,
       photoPrompt: t.photoPrompt,
+      model: args.model,
+      fovYDeg: Number.isFinite(args.fovYDeg) ? args.fovYDeg : undefined,
+      gridW: args.grid?.[0],
+      gridH: args.grid?.[1],
+      atlasW: args.atlas?.[0],
+      atlasH: args.atlas?.[1],
       multiViewInpaint: args.multiViewInpaint ?? true,
       onProgress: (stage, detail) => {
         console.log(`[${t.id}] [${stage}] ${detail}`);
       },
     });
-    console.log(`[${t.id}] Manifest written -> ${path.join(outDir, 'manifest.json')} (${manifest.metrics.potemkinFullTriangles} tris)`);
+    console.log(`[${t.id}] Manifest written -> ${path.join(outDir, 'manifest.json')} (${manifest.metrics.potemkinTriangles} tris)`);
   }
 
-  await updateScenesIndex(publicBase);
+  if (wroteInsidePublic && !args.noIndex) {
+    await updateScenesIndex(publicBase);
+  }
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
