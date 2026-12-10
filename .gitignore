@@ -62,3 +62,10 @@ public/interior-test/
 # Co-Evolution v3 MapAnything environment (coevolution/setup_mapanything_env.sh)
 .venv-mapanything/
 .venv-mapanything-torchnext/
+
+# Standalone Nano Banana 3 site build output, local social GIFs & scratch assets
+dist-nanobanana3d/
+nanobanana3d_sequence.gif
+public/tmp_valve/
+public/nanobanana3/custom_scene/
+public/nanobanana3/subway_platform/

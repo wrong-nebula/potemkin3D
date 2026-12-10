@@ -1,0 +1,34 @@
+{
+  "scenes": [
+    {
+      "id": "sento_bathhouse",
+      "title": "Kyoto Sento Bathhouse",
+      "subtitle": "33-part watertight bathhouse hall · Mount Fuji mural · lantern skylight",
+      "metrics": {
+        "minDepthMeters": 2.373,
+        "p95DepthMeters": 9.684,
+        "maxDepthMeters": 36.098,
+        "normalUnitFrac": 1,
+        "potemkinTriangles": 5134,
+        "potemkinParts": 33,
+        "jolteonStrictPass": true,
+        "totalElapsedMs": 29684
+      }
+    },
+    {
+      "id": "luxor_temple",
+      "title": "Luxor Hypostyle Hall",
+      "subtitle": "4-page 2K PBR carved sandstone colonnade · inner sanctuary portal",
+      "metrics": {
+        "minDepthMeters": 3.679,
+        "p95DepthMeters": 21.091,
+        "maxDepthMeters": 36.098,
+        "normalUnitFrac": 1,
+        "potemkinTriangles": 40026,
+        "potemkinParts": 4,
+        "jolteonStrictPass": true,
+        "totalElapsedMs": 101513
+      }
+    }
+  ]
+}

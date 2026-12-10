@@ -624,6 +624,16 @@ export const MODELS: Record<string, EditModel> = {
       image_urls: [i.imageUrl, ...(i.styleUrls ?? []), ...(i.refUrls ?? [])],
       resolution: i.size > 2048 ? '4K' : i.size > 1024 ? '2K' : '1K', aspect_ratio: '1:1', seed: i.seed, output_format: 'png', num_images: 1 }),
   },
+  'nano-banana-3': {
+    key: 'nano-banana-3', label: 'Nano Banana 3', endpoint: 'google/nano-banana-3/edit', mask: 'white', price: 0.05, readsNotes: true, maxStyle: 4, maxRefs: 4,
+    openrouterModel: 'google/gemini-nano-banana-3', openrouterMaxResolution: '4K', openrouterSupportsSeed: true,
+    priceAt: (s) => (s <= 1024 ? 0.05 : s <= 2048 ? 0.1 : 0.2),
+    text: (c) => (isPainted(c.wording) ? numbered(prompts.caption(c)) : prompts.instruction(c)),
+    input: (i) => ({ prompt: isPainted(i.prompt.wording) ? numbered(prompts.caption(i.prompt)) : prompts.instruction(i.prompt),
+      image_urls: [i.imageUrl, ...(i.styleUrls ?? []), ...(i.refUrls ?? [])],
+      ...(i.maskUrl && i.prompt.mode !== 'first' ? { mask_url: i.maskUrl } : {}),
+      resolution: i.size > 2048 ? '4K' : i.size > 1024 ? '2K' : '1K', aspect_ratio: '1:1', seed: i.seed, output_format: 'png', num_images: 1 }),
+  },
 
   'flux3': {
     key: 'flux3', label: 'FLUX 3', endpoint: 'blackforestlabs/flux-3/edit-image', mask: null, price: 0.048, maxStyle: 3, maxRefs: 3,

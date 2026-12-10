@@ -1,0 +1,32 @@
+{
+  "pages": [
+    {
+      "material": 0,
+      "base": "p0_base.jpg",
+      "size": 4096,
+      "normal": "p0_normal.jpg",
+      "orm": "p0_orm.jpg"
+    },
+    {
+      "material": 1,
+      "base": "p1_base.jpg",
+      "size": 4096,
+      "normal": "p1_normal.jpg",
+      "orm": "p1_orm.jpg"
+    },
+    {
+      "material": 2,
+      "base": "p2_base.jpg",
+      "size": 4096,
+      "normal": "p2_normal.jpg",
+      "orm": "p2_orm.jpg"
+    },
+    {
+      "material": 3,
+      "base": "p3_base.jpg",
+      "size": 4096,
+      "normal": "p3_normal.jpg",
+      "orm": "p3_orm.jpg"
+    }
+  ]
+}

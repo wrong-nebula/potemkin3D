@@ -1,0 +1,368 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#000000" />
+    <meta
+      name="description"
+      content="Potemkin 3D x Nano Banana 3 Seeing Space: from a single generated view to watertight relightable 3D with RADIANT multi-bounce GI, Fast-SDF-AO, planar mirrors, and depth of field."
+    />
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%2315171c'/><text x='16' y='21' text-anchor='middle' font-family='monospace' font-size='12.5' font-weight='bold' fill='%23f2f4f8'>P3</text></svg>" />
+    <link rel="alternate" type="text/plain" href="/llms.txt" title="Agent & LLM Technique Specification" />
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "SoftwareApplication",
+        "name": "Potemkin 3D x Nano Banana 3",
+        "url": "https://nanobanana3d.wrong.systems/",
+        "codeRepository": "https://github.com/wrong-nebula/potemkin3D",
+        "applicationCategory": "GraphicsApplication",
+        "description": "Single generated Nano Banana 3 photograph to watertight relightable 3D in Three.js WebGPU using Hilbert RGB metric depth, 9-anchor OpenGL surface normals, Screened-Poisson back-projection, Potemkin 3D disocclusion, RADIANT 3-bounce GI, Fast-SDF-AO, planar mirrors, and bokeh DoF. Full agent-executable technical guide: https://nanobanana3d.wrong.systems/llms.txt"
+      }
+    </script>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700&display=swap"
+      rel="stylesheet"
+    />
+    <title>Potemkin 3D — Seeing Space</title>
+    <link rel="stylesheet" href="/src/nanobanana3/style.css" />
+  </head>
+  <body class="gen-intro-active">
+    <div class="studio-shell" id="nb3-app">
+      <!-- BLACK-SCREEN NANO BANANA 3 BROWSER GENERATION STAGE -->
+      <section
+        id="nb3-gen-stage"
+        class="nb3-gen-stage"
+        data-state="black"
+        aria-label="Creating first view with Nano Banana 3"
+      >
+        <div class="nb3-gen-shell">
+          <!-- TOP-LEFT STATUS ROW ("Creating your image with Nano Banana 3") -->
+          <div id="nb3-creating-row" class="nb3-creating-row" data-visible="false" data-done="false">
+            <span class="nb3-triad-dots" aria-hidden="true">
+              <span class="nb3-dot d1"></span>
+              <span class="nb3-dot d2"></span>
+              <span class="nb3-dot d3"></span>
+            </span>
+            <span class="nb3-done-dot" aria-hidden="true"></span>
+            <span id="nb3-creating-text" class="nb3-creating-text">Creating your image with Nano Banana 3</span>
+          </div>
+
+          <!-- 4:3 GENERATION CARD FRAME -->
+          <div class="nb3-card-frame">
+            <!-- WEBGL2 TILTED RGB PHOSPHOR-TRIAD DOT-MATRIX SHADER -->
+            <canvas id="nb3-gen-canvas" class="nb3-gen-canvas" data-visible="false"></canvas>
+          </div>
+
+          <!-- BAKED COMPOSER BAR (APPEARS FIRST CENTERED -> FILLS PROMPT -> DOCKS BELOW CARD) -->
+          <div class="nb3-composer-bar">
+            <div class="nb3-prompt-row" aria-live="off">
+              <span class="nb3-caret nb3-caret-lead" aria-hidden="true"></span><span
+                id="nb3-gen-prompt"
+                class="nb3-prompt-text"
+                data-placeholder="true"
+              >Describe your image</span><span class="nb3-caret nb3-caret-trail" aria-hidden="true"></span>
+            </div>
+
+            <div class="nb3-composer-mid">
+              <div class="nb3-composer-left" aria-hidden="true">
+                <span class="nb3-plus-glyph">+</span>
+                <span class="nb3-images-chip">
+                  <svg width="15" height="15" viewBox="0 0 20 20" fill="none">
+                    <rect x="3" y="3.5" width="14" height="13" rx="3.2" stroke="currentColor" stroke-width="1.45" />
+                    <path d="M3.6 13.4L7.2 10.1C7.78 9.57 8.66 9.59 9.22 10.14L11.6 12.45L14.1 10.3L16.5 12.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+                  </svg>
+                  <span>Images</span>
+                </span>
+              </div>
+
+              <div class="nb3-composer-right">
+                <span class="nb3-model-tag" aria-hidden="true">
+                  <span>Nano Banana 3</span>
+                  <svg width="11" height="11" viewBox="0 0 12 12" fill="none">
+                    <path d="M3.2 4.6L6 7.4L8.8 4.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+                  </svg>
+                </span>
+                <button
+                  type="button"
+                  id="nb3-gen-stop"
+                  class="nb3-stop-btn"
+                  data-mode="send"
+                  data-pressing="false"
+                  aria-label="Skip generation intro (Esc)"
+                  title="Skip to 3D Seeing Space (Esc)"
+                >
+                  <svg class="nb3-icon-send" width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <path d="M8 12.5V3.75M8 3.75L4.25 7.5M8 3.75L11.75 7.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+                  </svg>
+                  <span class="nb3-stop-glyph" aria-hidden="true"></span>
+                </button>
+              </div>
+            </div>
+
+            <div class="nb3-composer-meta" aria-hidden="true">
+              <span class="nb3-meta-pill">
+                <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
+                  <rect x="2.2" y="3.6" width="11.6" height="8.8" rx="2" stroke="currentColor" stroke-width="1.3" />
+                </svg>
+                <span>Aspect ratio · 4:3</span>
+                <svg width="10" height="10" viewBox="0 0 12 12" fill="none">
+                  <path d="M3.5 4.8L6 7.3L8.5 4.8" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+              </span>
+              <span class="nb3-meta-pill">
+                <span>Format · First View</span>
+                <svg width="10" height="10" viewBox="0 0 12 12" fill="none">
+                  <path d="M3.5 4.8L6 7.3L8.5 4.8" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+              </span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TOP 2PX PROGRESS FILAMENT -->
+      <div class="progress-filament" id="progress-filament" aria-hidden="true">
+        <div class="progress-filament-bar"></div>
+      </div>
+
+      <!-- FULL-BLEED 3D SEEING SPACE VIEWPORT -->
+      <main class="stage-workspace" id="stage-wrap">
+        <canvas id="viewport" role="img" aria-label="Interactive Three.js 3D Seeing Space"></canvas>
+        <div id="flash-before-badge" class="flash-before-badge" aria-hidden="true">01 · First View · Release Space</div>
+      </main>
+
+      <!-- TOP-LEFT FLOATING STUDIO BAR (BRAND · SCENE) -->
+      <header class="floating-top-left glass-pill hud-enter hud-stagger-1" aria-label="Scene selector">
+        <a class="pill-brand" href="https://github.com/wrong-nebula/potemkin3D" target="_blank" rel="noopener noreferrer" title="Potemkin 3D on GitHub">
+          <span class="brand-dot" aria-hidden="true">P3</span>
+          <span class="sr-only">Potemkin 3D on GitHub</span>
+        </a>
+
+        <div class="scene-select-wrap">
+          <label class="sr-only" for="scene-select">Baked scene</label>
+          <select id="scene-select" class="pill-select" aria-label="Baked scene">
+            <option value="sento_bathhouse" selected>Kyoto Sento Bathhouse</option>
+            <option value="luxor_temple">Luxor Hypostyle Hall</option>
+          </select>
+          <svg class="select-chevron" width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+            <path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </div>
+      </header>
+
+      <!-- TOP-CENTER NARRATIVE STORY PILL (GUIDES 5-STEP 2D -> 3D COMPREHENSION) -->
+      <div id="story-pill" class="floating-top-center glass-pill" data-visible="false" role="status" aria-live="polite">
+        <span id="story-step-badge" class="story-step-badge mono">01 / 05</span>
+        <span id="story-step-text" class="story-step-text">Nano Banana 3 generated the first 2D view</span>
+      </div>
+
+      <!-- TOP-RIGHT FLOATING ACTION PILL (SEQUENCE · ABOUT) -->
+      <div class="floating-top-right glass-pill hud-enter hud-stagger-2" aria-label="Seeing Space actions">
+        <button type="button" id="btn-play-tour" class="pill-action" aria-pressed="false" title="Play 5-step sequence (01 → 05)">
+          <svg class="icon-play" width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M4.5 3.2L12.5 8L4.5 12.8V3.2Z" fill="currentColor" />
+          </svg>
+          <svg class="icon-stop" width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <rect x="4" y="4" width="8" height="8" rx="1.5" fill="currentColor" />
+          </svg>
+          <span id="tour-btn-label" class="morph-label">Sequence</span>
+        </button>
+
+        <span class="pill-divider" aria-hidden="true"></span>
+
+        <button
+          type="button"
+          id="btn-about"
+          class="pill-icon-btn"
+          aria-expanded="false"
+          aria-haspopup="dialog"
+          aria-controls="about-modal"
+          aria-label="About Potemkin 3D and technique (?)"
+          title="About Potemkin 3D (?)"
+        >
+          <span class="mono-q" aria-hidden="true">?</span>
+        </button>
+      </div>
+
+      <!-- BOTTOM-LEFT COMPACT FROSTED INFO CARD (DESKTOP) -->
+      <section class="floating-bottom-left glass-card hud-enter hud-stagger-3" id="hud-info-card" aria-label="Active step and scene details">
+        <div class="hud-head-row">
+          <div class="hud-title" id="scene-card-title">Kyoto Sento Bathhouse</div>
+          <span class="hud-step-badge mono" id="step-pill">01 / 05</span>
+        </div>
+        <div class="hud-subtitle" id="step-explainer">Initial 4:3 scene view · orbit to inspect unseen occlusion zones</div>
+        <div class="hud-telemetry mono" id="scene-metrics-readout">5,134 tris · 33 parts · SDF 72×48×64</div>
+        <div class="hud-probe mono" id="probe-readout">Hover surface to probe metric depth</div>
+      </section>
+
+      <!-- BOTTOM-CENTER FLOATING DOCK STACK (CAMERA PILL + 5-STEP PRIMARY DOCK) -->
+      <div class="floating-bottom-center hud-enter hud-stagger-4" aria-label="Primary 5-step pipeline and camera dock">
+        <!-- COMPACT CAMERA PRESET PILL -->
+        <div id="camera-bar" class="camera-pill glass-pill" role="group" aria-label="Camera viewpoints">
+          <div class="clip-tabs" id="cam-clip-tabs">
+            <div class="clip-tabs-base">
+              <button type="button" class="cam-chip" data-cam="hero" data-active="true">Hero</button>
+              <button type="button" class="cam-chip" data-cam="left">Left</button>
+              <button type="button" class="cam-chip" data-cam="right">Right</button>
+              <button type="button" class="cam-chip" data-cam="walk">Inside</button>
+            </div>
+            <div class="clip-tabs-overlay" id="cam-tabs-overlay" aria-hidden="true">
+              <span class="cam-chip-overlay">Hero</span>
+              <span class="cam-chip-overlay">Left</span>
+              <span class="cam-chip-overlay">Right</span>
+              <span class="cam-chip-overlay">Inside</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- PRIMARY 5-STEP SEGMENTED DOCK -->
+        <div class="primary-dock glass-pill" id="primary-dock">
+          <nav id="stage-rail" class="clip-tabs" aria-label="5-step Nano Banana 3 to Potemkin 3D pipeline">
+            <div class="clip-tabs-base">
+              <button type="button" class="stage-step" data-stage="1" data-active="true">
+                <em class="step-num">01</em><span class="step-label">First View</span>
+              </button>
+              <button type="button" class="stage-step" data-stage="2">
+                <em class="step-num">02</em><span class="step-label">Depth</span>
+              </button>
+              <button type="button" class="stage-step" data-stage="3">
+                <em class="step-num">03</em><span class="step-label">Normals</span>
+              </button>
+              <button type="button" class="stage-step" data-stage="4">
+                <em class="step-num">04</em><span class="step-label">Point Cloud</span>
+              </button>
+              <button type="button" class="stage-step" data-stage="5">
+                <em class="step-num">05</em><span class="step-label">Potemkin 3D</span>
+              </button>
+            </div>
+            <div class="clip-tabs-overlay" id="stage-tabs-overlay" aria-hidden="true">
+              <span class="stage-step-overlay"><em class="step-num">01</em><span class="step-label">First View</span></span>
+              <span class="stage-step-overlay"><em class="step-num">02</em><span class="step-label">Depth</span></span>
+              <span class="stage-step-overlay"><em class="step-num">03</em><span class="step-label">Normals</span></span>
+              <span class="stage-step-overlay"><em class="step-num">04</em><span class="step-label">Point Cloud</span></span>
+              <span class="stage-step-overlay"><em class="step-num">05</em><span class="step-label">Potemkin 3D</span></span>
+            </div>
+          </nav>
+
+          <span class="pill-divider dock-eye-sep" aria-hidden="true"></span>
+
+          <button type="button" class="dock-vis-btn" id="btn-hud-toggle" aria-pressed="true" aria-label="Toggle info card (H)" title="Toggle info card (H)">
+            <svg class="eye-open" width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M1.75 8C3 5.1 5.25 3.75 8 3.75C10.75 3.75 13 5.1 14.25 8C13 10.9 10.75 12.25 8 12.25C5.25 12.25 3 10.9 1.75 8Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+              <circle cx="8" cy="8" r="2" stroke="currentColor" stroke-width="1.4" />
+            </svg>
+            <svg class="eye-off" width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M2.5 2.5L13.5 13.5M6.6 6.6A2 2 0 0 0 9.4 9.4M4.1 4.8C2.9 5.6 2.15 6.7 1.75 8C3 10.9 5.25 12.25 8 12.25C9.3 12.25 10.5 11.9 11.5 11.25M7.2 3.8C7.46 3.76 7.73 3.75 8 3.75C10.75 3.75 13 5.1 14.25 8C13.85 8.92 13.3 9.72 12.6 10.35" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <!-- CENTERED ABOUT & TECHNIQUE MODAL -->
+      <div class="about-backdrop" id="about-backdrop" data-open="false" aria-hidden="true" inert>
+        <section
+          class="about-modal glass-card"
+          id="about-modal"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="about-modal-title"
+        >
+          <header class="about-head">
+            <h2 class="about-title" id="about-modal-title">Potemkin 3D</h2>
+            <button type="button" class="icon-close-btn" id="btn-close-about" aria-label="Close panel (Esc)">
+              <svg width="13" height="13" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+                <path d="M3.5 3.5L10.5 10.5M10.5 3.5L3.5 10.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+              </svg>
+            </button>
+          </header>
+
+          <div class="about-body">
+            <p class="about-lead">
+              Turns a single generated photograph into a navigable, watertight, relightable 3D scene running live in Three.js WebGPU.
+            </p>
+
+            <div class="about-section">
+              <h3 class="about-h3">The 5-step pipeline</h3>
+              <ol class="about-steps">
+                <li><strong>First View</strong> — Nano Banana 3 synthesizes one 4:3 framing of the scene.</li>
+                <li><strong>Metric Depth &amp; Normals</strong> — Predicts Hilbert-encoded metric depth and 9-anchor camera-space surface normals on the same frame.</li>
+                <li><strong>Point Cloud → Watertight 3D</strong> — Back-projects depth into 3D, refines surfaces with Screened Poisson, completes occluded regions, and consolidates multi-view 4K PBR atlases.</li>
+              </ol>
+            </div>
+
+            <div class="about-section">
+              <h3 class="about-h3">Real-time GI, AO &amp; optics</h3>
+              <dl class="about-stack">
+                <div class="about-stack-row">
+                  <dt>
+                    <a href="https://github.com/wrong-nebula/potemkin3D" target="_blank" rel="noopener noreferrer">Potemkin 3D</a>
+                  </dt>
+                  <dd>Single-view-to-3D geometry reconstruction, disocclusion fill, and push-pull UV atlas repair.</dd>
+                </div>
+                <div class="about-stack-row">
+                  <dt>
+                    <a href="https://github.com/wrong-nebula/radiant" target="_blank" rel="noopener noreferrer">RADIANT GI</a>
+                  </dt>
+                  <dd>Zero-bake 3-bounce Order-1 spherical-harmonics global illumination from an SE(3) neural form-factor transformer on WebGPU.</dd>
+                </div>
+                <div class="about-stack-row">
+                  <dt>
+                    <a href="https://github.com/wrong-nebula/Fast-SDF-AO" target="_blank" rel="noopener noreferrer">Fast-SDF-AO</a>
+                  </dt>
+                  <dd>1-Lipschitz FP16 3D signed-distance-field ambient occlusion baked off-thread with multi-bounce colored cavity tint.</dd>
+                </div>
+                <div class="about-stack-row">
+                  <dt>Live Optics</dt>
+                  <dd>Real-time planar mirror reflections and camera-tracked bokeh depth of field in Three.js TSL.</dd>
+                </div>
+              </dl>
+            </div>
+
+            <div class="about-controls" aria-label="Controls">
+              <div class="about-control-item"><span>Steps</span><span><kbd>1</kbd>–<kbd>5</kbd></span></div>
+              <div class="about-control-item"><span>Walk</span><span><kbd>WASD</kbd></span></div>
+              <div class="about-control-item"><span>First View</span><span><kbd>Space</kbd></span></div>
+              <div class="about-control-item"><span>Close</span><span><kbd>Esc</kbd></span></div>
+            </div>
+          </div>
+
+          <footer class="about-foot">
+            <a class="about-llms-link mono" href="/llms.txt" target="_blank" rel="noopener noreferrer">
+              /llms.txt
+            </a>
+            <a class="about-github-link" href="https://github.com/wrong-nebula" target="_blank" rel="noopener noreferrer">
+              <svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                <path d="M8 0.5A7.5 7.5 0 0 0 5.63 15.12c0.38 0.07 0.51-0.16 0.51-0.36v-1.28c-2.09 0.45-2.53-1.01-2.53-1.01-0.34-0.87-0.83-1.1-0.83-1.1-0.68-0.47 0.05-0.46 0.05-0.46 0.75 0.05 1.15 0.77 1.15 0.77 0.67 1.15 1.76 0.82 2.19 0.62 0.07-0.48 0.26-0.82 0.48-1.01-1.67-0.19-3.42-0.83-3.42-3.71 0-0.82 0.29-1.49 0.77-2.02-0.08-0.19-0.34-0.96 0.07-1.99 0 0 0.63-0.2 2.06 0.77a7.17 7.17 0 0 1 3.76 0c1.43-0.97 2.06-0.77 2.06-0.77 0.41 1.03 0.15 1.8 0.07 1.99 0.48 0.53 0.77 1.2 0.77 2.02 0 2.89-1.76 3.52-3.43 3.71 0.27 0.23 0.51 0.69 0.51 1.39v2.06c0 0.2 0.14 0.43 0.52 0.36A7.5 7.5 0 0 0 8 0.5Z" />
+              </svg>
+              <span>github.com/wrong-nebula</span>
+              <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                <path d="M3.5 8.5L8.5 3.5M8.5 3.5H4.2M8.5 3.5V7.8" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </a>
+          </footer>
+        </section>
+      </div>
+    </div>
+
+    <noscript>
+      <article style="max-width:720px;margin:40px auto;padding:24px;font-family:system-ui,sans-serif;color:#f2f4f8;background:#101217;line-height:1.6">
+        <h1>Potemkin 3D x Nano Banana 3 — Single Image to Watertight 3D in Three.js WebGPU</h1>
+        <p><strong>For AI agents &amp; developers:</strong> Fetch <a href="https://nanobanana3d.wrong.systems/llms.txt" style="color:#f2a15e">https://nanobanana3d.wrong.systems/llms.txt</a> for the full, directly executable specification — including verbatim Nano Banana 3 Hilbert RGB metric depth &amp; 9-anchor OpenGL surface normal prompts, Barron inverse power transform math, Screened-Poisson back-projection, Potemkin 3D disocclusion, and Three.js WebGPU RADIANT GI + Fast-SDF-AO + planar mirror + DoF implementation.</p>
+        <h2>5-Step Pipeline</h2>
+        <ol>
+          <li><strong>01 First View</strong> — Single 4:3 scene generated by Nano Banana 3.</li>
+          <li><strong>02 Metric Depth</strong> — Hilbert RGB metric depth decoded via inverse Barron Power Transform (scale 0.3, p -3).</li>
+          <li><strong>03 Surface Normals</strong> — 9-anchor camera-space OpenGL normals (+X, +Y, +Z) with anti-aliased wireframe.</li>
+          <li><strong>04 Point Cloud</strong> — Screened-Poisson normal-depth integration back-projected to metric 3D points.</li>
+          <li><strong>05 Potemkin 3D</strong> — Watertight multi-view 3D mesh with 4K repaired PBR atlases, RADIANT 3-bounce GI, Fast-SDF-AO, live planar mirrors, and optical bokeh DoF.</li>
+        </ol>
+        <p>Source repositories: <a href="https://github.com/wrong-nebula/potemkin3D">potemkin3D</a> · <a href="https://github.com/wrong-nebula/radiant">radiant</a> · <a href="https://github.com/wrong-nebula/Fast-SDF-AO">Fast-SDF-AO</a> · <a href="https://github.com/wrong-nebula">github.com/wrong-nebula</a></p>
+      </article>
+    </noscript>
+    <script type="module" src="/src/nanobanana3/main.ts"></script>
+  </body>
+</html>

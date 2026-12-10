@@ -1,0 +1,93 @@
+{
+  "id": "sento_bathhouse",
+  "title": "Kyoto Sento Bathhouse",
+  "subtitle": "33-part watertight bathhouse hall · Mount Fuji mural · lantern skylight",
+  "sceneBrief": "Traditional Japanese sento bathhouse hall with glazed ceramic floor & columns, washing Mirrors & yellow hinoki-style bowls, cypress cold plunge tub, herbal baths, glowing glass globe lamps, and a panoramic Mount Fuji mural.",
+  "createdAt": "2026-12-10T05:31:36.452Z",
+  "fovYDeg": 54,
+  "pointCloudGridW": 288,
+  "pointCloudGridH": 216,
+  "photoWidth": 1024,
+  "photoHeight": 768,
+  "envPreset": "arch_overcast",
+  "sunAzDeg": 34,
+  "sunElDeg": 46,
+  "orbPos": [
+    0.35,
+    1.55,
+    -1.25
+  ],
+  "cameras": {
+    "hero": {
+      "pos": [
+        2.35,
+        1.68,
+        3.65
+      ],
+      "target": [
+        -0.55,
+        1.45,
+        -3.5
+      ],
+      "fovYDeg": 54
+    },
+    "left": {
+      "pos": [
+        -2.45,
+        1.62,
+        3.15
+      ],
+      "target": [
+        0.65,
+        1.42,
+        -3.4
+      ],
+      "fovYDeg": 54
+    },
+    "right": {
+      "pos": [
+        4.35,
+        1.72,
+        1.35
+      ],
+      "target": [
+        -1.1,
+        1.35,
+        -3.35
+      ],
+      "fovYDeg": 54
+    },
+    "walk": {
+      "pos": [
+        0.35,
+        1.55,
+        -0.45
+      ],
+      "target": [
+        0.15,
+        1.55,
+        -4.35
+      ],
+      "fovYDeg": 54
+    }
+  },
+  "metrics": {
+    "minDepthMeters": 2.373,
+    "p95DepthMeters": 9.684,
+    "maxDepthMeters": 36.098,
+    "normalUnitFrac": 1,
+    "potemkinTriangles": 5134,
+    "potemkinParts": 33,
+    "jolteonStrictPass": true,
+    "totalElapsedMs": 29684
+  },
+  "files": {
+    "photo": "photo.png",
+    "depthHilbert": "depth_hilbert.png",
+    "normalsRgb": "normals_rgb.png",
+    "viewLeft": "view_left.png",
+    "viewRight": "view_right.png",
+    "atlasPreview": "atlas_preview.png",
+    "potemkinGlb": "potemkin.glb"
+  }
+}

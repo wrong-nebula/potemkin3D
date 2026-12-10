@@ -1,0 +1,11 @@
+{
+  "pages": [
+    {
+      "material": "all",
+      "base": "p0_base.jpg",
+      "size": 4096,
+      "normal": "p0_normal.jpg",
+      "orm": "p0_orm.jpg"
+    }
+  ]
+}
