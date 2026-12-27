@@ -28,10 +28,10 @@ import urllib.request
 from pathlib import Path
 from PIL import Image, ImageDraw
 
-PROCGEN_ROOT = Path("/Users/user/conductor/procedural kit/procedural-modeling-cpp-9e41e9/procgen")
+PROCGEN_ROOT = Path.home() / "conductor/procedural kit/procedural-modeling-cpp-9e41e9/procgen"
 PGM_BIN = Path(os.environ.get("PGM_BIN") or os.environ.get("PGBENCH_PGM") or PROCGEN_ROOT / "build-release" / "pgm")
 RECIPES_DIR = PROCGEN_ROOT / "recipes"
-MUJOCO_AUDIT = Path("/Users/user/conductor/procedural kit/model-bench/harness/mujoco_audit.py")
+MUJOCO_AUDIT = Path.home() / "conductor/procedural kit/model-bench/harness/mujoco_audit.py"
 BELL_TEST = Path(__file__).resolve().parent / "mujoco_bell_test.py"
 
 MUJOCO_SYSTEM_ADDON = """

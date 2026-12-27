@@ -15,7 +15,7 @@ import json
 import sys
 from pathlib import Path
 
-HARNESS_DIR = Path("/Users/user/conductor/procedural kit/model-bench/harness")
+HARNESS_DIR = Path.home() / "conductor/procedural kit/model-bench/harness"
 if str(HARNESS_DIR) not in sys.path:
     sys.path.insert(0, str(HARNESS_DIR))
 

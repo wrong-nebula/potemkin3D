@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Depth-Driven LibreTerrain Bridge (`libreterrain_bridge.py`).
 
-Adapts the local Rust LibreTerrain engine (`/Users/user/conductor/voxel engine/tools/libreterrain`)
+Adapts the local Rust LibreTerrain engine (`~/conductor/voxel engine/tools/libreterrain`)
 to our scene decomposition pipeline using ALL our knowledge & depth maps:
   1. Fuses Apple `DepthPro2-S` metric ground cloud (`sky_splat.ply`) with exact building OBB
      terraces & road grades from `village_manifest.json` into a 16-bit seed heightfield.
@@ -27,7 +27,7 @@ from PIL import Image
 
 ROOT = Path(__file__).resolve().parent.parent
 PUB = ROOT / "public/village-aerial"
-LIBRE_ENGINE = Path("/Users/user/conductor/voxel engine/tools/libreterrain")
+LIBRE_ENGINE = Path.home() / "conductor/voxel engine/tools/libreterrain"
 
 sys.path.insert(0, str(ROOT / "coevolution/village_aerial"))
 from site_layout_harness import is_point_inside_any_building, is_point_inside_any_road

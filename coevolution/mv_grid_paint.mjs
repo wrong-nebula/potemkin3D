@@ -17,6 +17,7 @@
  */
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
@@ -30,7 +31,7 @@ const OPENROUTER_IMG_ENDPOINT = 'https://openrouter.ai/api/v1/images';
 const DEFAULT_PAINT_MODEL = 'black-forest-labs/flux-3-image-klein';
 const PAINT_MODEL_FALLBACK_COST = { 'black-forest-labs/flux-3-image-klein': 0.014, 'bytedance-seed/seedream-5-5': 0.043 };
 let PAINT_MODEL = process.env.COEVO_PAINT_MODEL || DEFAULT_PAINT_MODEL;
-const MPS_PYTHON = '/Users/user/conductor/procedural kit/model-bench/.venv-style/bin/python';
+const MPS_PYTHON = path.join(os.homedir(), 'conductor/procedural kit/model-bench/.venv-style/bin/python');
 // Co-Evolution v3: dedicated MapAnything environment (coevolution/setup_mapanything_env.sh)
 const MAPANYTHING_PYTHON = process.env.MAPANYTHING_PYTHON || path.join(ROOT, '.venv-mapanything/bin/python');
 const DEPTH_BACKENDS = ['depthpro2', 'depthanything', 'mapanything'];

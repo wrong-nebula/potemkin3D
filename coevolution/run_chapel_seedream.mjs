@@ -12,6 +12,7 @@
  */
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -20,8 +21,8 @@ const COEVO = path.join(ROOT, 'coevolution');
 const WEB_PREFIX = '/coevolution-chapel';
 const PUB = path.join(ROOT, 'public/coevolution-chapel');
 const STATE_PATH = path.join(PUB, 'state.json');
-const PGM_BIN = '/Users/user/conductor/procedural kit/procedural-modeling-cpp-9e41e9/procgen/build-release/pgm';
-const MJ_AUDIT = '/Users/user/conductor/procedural kit/model-bench/harness/mujoco_audit.py';
+const PGM_BIN = path.join(os.homedir(), 'conductor/procedural kit/procedural-modeling-cpp-9e41e9/procgen/build-release/pgm');
+const MJ_AUDIT = path.join(os.homedir(), 'conductor/procedural kit/model-bench/harness/mujoco_audit.py');
 const DOC_REL = 'workspace_chapel/recipes/site/coevolution/grisons-chapel.json';
 const DOC_PATH = path.join(COEVO, DOC_REL);
 

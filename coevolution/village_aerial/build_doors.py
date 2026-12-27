@@ -15,7 +15,7 @@ from common_kit import BUTT, Kit, Graph, control, port
 ROOT = Path(__file__).resolve().parent.parent.parent
 VDIR = Path(__file__).resolve().parent
 PUB = ROOT / "public/village-aerial"
-PGM = Path("/Users/user/conductor/procedural kit/procedural-modeling-cpp-9e41e9/procgen/build-release/pgm")
+PGM = Path.home() / "conductor/procedural kit/procedural-modeling-cpp-9e41e9/procgen/build-release/pgm"
 EMESH_TO_GLB = ROOT / "coevolution/emesh_to_glb.py"
 
 

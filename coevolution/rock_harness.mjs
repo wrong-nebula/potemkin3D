@@ -14,21 +14,23 @@
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CACHE_DIR = path.join(HERE, '.rock_cache');
-const LOVEROCKS = process.env.LOVEROCKS_DIR || '/Users/user/conductor/love-rocks';
+const LOVEROCKS = process.env.LOVEROCKS_DIR || path.join(os.homedir(), 'conductor/love-rocks');
+const loveRocks = (file) => pathToFileURL(path.join(LOVEROCKS, file)).href;
 
-import { initSync } from '/Users/user/conductor/love-rocks/src/wasm/fjord_engine.js';
-import { generateSource } from '/Users/user/conductor/love-rocks/src/source.js';
-import { buildLODs, STRIDE } from '/Users/user/conductor/love-rocks/src/lod.js';
-import { seeded } from '/Users/user/conductor/love-rocks/src/random.js';
-import { simulateClimate } from '/Users/user/conductor/love-rocks/src/climate.js';
-import fjordPresets from '/Users/user/conductor/love-rocks/engine/src/presets.json' with { type: 'json' };
-import { volcanicPresets } from '/Users/user/conductor/love-rocks/src/volcanic.js';
-import { geologyPresets } from '/Users/user/conductor/love-rocks/src/geology.js';
+const { initSync } = await import(loveRocks('src/wasm/fjord_engine.js'));
+const { generateSource } = await import(loveRocks('src/source.js'));
+const { buildLODs, STRIDE } = await import(loveRocks('src/lod.js'));
+const { seeded } = await import(loveRocks('src/random.js'));
+const { simulateClimate } = await import(loveRocks('src/climate.js'));
+const { default: fjordPresets } = await import(loveRocks('engine/src/presets.json'), { with: { type: 'json' } });
+const { volcanicPresets } = await import(loveRocks('src/volcanic.js'));
+const { geologyPresets } = await import(loveRocks('src/geology.js'));
 
 const ALL_PRESETS = [...fjordPresets, ...volcanicPresets, ...geologyPresets];
 

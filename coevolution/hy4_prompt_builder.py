@@ -16,6 +16,8 @@ import argparse
 import json
 from pathlib import Path
 
+WORKTREE = Path(__file__).resolve().parent.parent
+
 
 def select_model(kinematic: bool, provider: str = "hy4") -> str:
     if provider == "neon":
@@ -43,7 +45,7 @@ def build_prompt(
         f"2. View `{ref_crop_path}` (768px target crop).\n"
         + (f"3. Copy/extend `{base_script}` -> `{target_script}` (do NOT rewrite untouched sections; use `cp` + targeted `edit`!)." if base_script else f"3. Write standalone plugin `{target_script}` exporting `apply(g, ctx, parts)`.")
     )
-    return f"""You are executing **Round {round_idx} of {total_rounds}** inside `/Users/user/conductor/procedural kit/wt-coevolution`.
+    return f"""You are executing **Round {round_idx} of {total_rounds}** inside `{WORKTREE}`.
 
 ### Efficiency & Verification Rules (STRICT)
 - Keep edits surgical (use `cp` + targeted `edit` or standalone plugin write — never rewrite untouched geometry!).
@@ -60,7 +62,7 @@ def build_prompt(
 
 ### Single Unified Verification Command (RUN THIS!)
 ```bash
-cd "/Users/user/conductor/procedural kit/wt-coevolution"
+cd "{WORKTREE}"
 python3 coevolution/verify_round.py \\
   --script "{target_script}" \\
   --doc "{doc_path}" \\

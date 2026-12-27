@@ -15,7 +15,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-PGM = Path("/Users/user/conductor/procedural kit/procedural-modeling-cpp-9e41e9/procgen/build-release/pgm")
+PGM = Path.home() / "conductor/procedural kit/procedural-modeling-cpp-9e41e9/procgen/build-release/pgm"
 
 
 def r3(arr) -> list[float]:

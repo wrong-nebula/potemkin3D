@@ -9,6 +9,7 @@
  */
 import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -17,10 +18,10 @@ const COEVO = path.join(ROOT, 'coevolution');
 const WEB_PREFIX = '/coevolution-watermill-hy4';
 const PUB = path.join(ROOT, 'public/coevolution-watermill-hy4');
 const STATE_PATH = path.join(PUB, 'state.json');
-const PGM_BIN = '/Users/user/conductor/procedural kit/procedural-modeling-cpp-9e41e9/procgen/build-release/pgm';
-const MJ_AUDIT = '/Users/user/conductor/procedural kit/model-bench/harness/mujoco_audit.py';
+const PGM_BIN = path.join(os.homedir(), 'conductor/procedural kit/procedural-modeling-cpp-9e41e9/procgen/build-release/pgm');
+const MJ_AUDIT = path.join(os.homedir(), 'conductor/procedural kit/model-bench/harness/mujoco_audit.py');
 const BELL_TEST = path.join(COEVO, 'mujoco_bell_test.py');
-const MPS_PYTHON = '/Users/user/conductor/procedural kit/model-bench/.venv-style/bin/python';
+const MPS_PYTHON = path.join(os.homedir(), 'conductor/procedural kit/model-bench/.venv-style/bin/python');
 const DOC_PATH = path.join(COEVO, 'workspace_watermill/recipes/site/coevolution/alpine-watermill.json');
 
 const ROUND_LABELS = [

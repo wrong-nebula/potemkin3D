@@ -24,7 +24,7 @@ from pathlib import Path
 import mujoco
 import numpy as np
 
-sys.path.insert(0, "/Users/user/conductor/procedural kit/model-bench/harness")
+sys.path.insert(0, str(Path.home() / "conductor/procedural kit/model-bench/harness"))
 import mujoco_audit as ma
 
 BELL_RE = re.compile(r"(bell|clapper|knocker|ring|pendulum|chime|wheel|sheave|handwheel|sail|rotor|vane)", re.I)

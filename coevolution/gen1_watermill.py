@@ -28,7 +28,7 @@ import math
 import sys
 from pathlib import Path
 
-PROCGEN_RECIPES = Path("/Users/user/conductor/procedural kit/procedural-modeling-cpp-9e41e9/procgen/recipes")
+PROCGEN_RECIPES = Path.home() / "conductor/procedural kit/procedural-modeling-cpp-9e41e9/procgen/recipes"
 if str(PROCGEN_RECIPES) not in sys.path:
     sys.path.insert(0, str(PROCGEN_RECIPES))
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Export `village_assembled_gen4.glb` to OBJ and bake an exact IEEE-754 float16 3D Signed
 Distance Field (`village_gen4.f16` + `village_gen4_sdf.json`) using wrong-nebula/Fast-SDF-AO
-(`/Users/user/conductor/DP-NNS AO/repo/bin/bake-sdf.mjs`) for real-time SDF AO +
+(`~/conductor/DP-NNS AO/repo/bin/bake-sdf.mjs`) for real-time SDF AO +
 Diffuse Multi-Bounce GI in Three.js!
 """
 from __future__ import annotations
@@ -15,7 +15,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 PUB = ROOT / "public/village-aerial"
-BAKE_SDF = Path("/Users/user/conductor/DP-NNS AO/repo/bin/bake-sdf.mjs")
+BAKE_SDF = Path.home() / "conductor/DP-NNS AO/repo/bin/bake-sdf.mjs"
 
 
 def glb_to_obj(glb_path: Path, obj_path: Path) -> tuple[list[float], list[float], int]:

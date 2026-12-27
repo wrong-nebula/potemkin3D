@@ -13,8 +13,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent.parent
 VDIR = Path(__file__).resolve().parent
 PUB = ROOT / "public/village-aerial"
-PGM = Path("/Users/user/conductor/procedural kit/procedural-modeling-cpp-9e41e9/procgen/build-release/pgm")
-MJ_AUDIT = Path("/Users/user/conductor/procedural kit/model-bench/harness/mujoco_audit.py")
+PGM = Path.home() / "conductor/procedural kit/procedural-modeling-cpp-9e41e9/procgen/build-release/pgm"
+MJ_AUDIT = Path.home() / "conductor/procedural kit/model-bench/harness/mujoco_audit.py"
 EMESH_TO_GLB = ROOT / "coevolution/emesh_to_glb.py"
 
 BUILDINGS = [
